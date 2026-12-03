@@ -18,7 +18,7 @@ import android.os.PowerManager
 import java.util.concurrent.Executors
 
 /**
- * Keeps the widget and its notification current. Polls Gluroo only while the screen is on (nobody can see
+ * Keeps the widget and its notification current. Polls the Nightscout site only while the screen is on (nobody can see
  * the widget otherwise), and right away when the screen turns on. Read-only; never alerts.
  */
 class GlucoseService : Service() {
@@ -108,12 +108,13 @@ class GlucoseService : Service() {
         worker.execute {
             var next = snapshot
             try {
+                LearnedEstimate.current = Store.fitted(this)
                 val reading = Gluroo.entries(server, header, System.currentTimeMillis())
                 val after = System.currentTimeMillis()
                 next = when {
                     reading == null -> next.with(status = "No readings returned", error = false)
                     next.reading != null && reading.time < next.reading!!.time -> next.with(status = "Older data returned · last reading kept", error = false)
-                    else -> next.with(reading = reading, status = "Gluroo connected", error = false)
+                    else -> next.with(reading = reading, status = Gluroo.sourceName(server) + " connected", error = false)
                 }
                 policy.success(after, next.reading?.time)
                 if (after - next.iobTime >= IOB_POLL_MS - 5_000) {
@@ -126,8 +127,8 @@ class GlucoseService : Service() {
                 next = next.with(error = true, status = when {
                     e.status == 401 || e.status == 403 -> "Authentication failed · update in app"
                     e.status == 429 -> "Daily API limit · paused until 00:00 UTC"
-                    e.status in 300..399 || e.status == 404 -> "Check the Gluroo URL in the app"
-                    else -> "Gluroo unavailable · retry scheduled"
+                    e.status in 300..399 || e.status == 404 -> "Check the site URL in the app"
+                    else -> Gluroo.sourceName(server) + " unavailable · retry scheduled"
                 })
             } catch (e: IllegalArgumentException) {
                 policy.fail(0, System.currentTimeMillis()); next = next.with(status = "Unexpected response · retry scheduled", error = true)

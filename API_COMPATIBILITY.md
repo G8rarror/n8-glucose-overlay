@@ -1,4 +1,4 @@
-# Gluroo API compatibility
+# API compatibility (Gluroo and Nightscout)
 
 Verified against [Gluroo's official GGC documentation](https://gluroo.com/support/gluroo-global-connect-ggc-nightscout-compatible-api/) on **October 15, 2026** (page updated September 24, 2026), before implementing retrieval.
 
@@ -25,10 +25,23 @@ Documented contract used by this application:
 - The report is saved as `treatments-check.txt` in the app's local data folder, or in the folder given with `--output`.
 - Gluroo documents that GET /treatments omits sensor changes, site changes and several other event types.
 
+## Fit to my data
+
+The tray item **Fit estimate to my data…** (and the same button on Android) sends one `GET /api/v1/entries.json?count=<about 300 a day>&find[date][$gte]=<30 days ago, epoch ms>` when the user asks for it, with a 16 MB response limit and a 2-minute timeout. Only `sgv` entries are used; meter, calibration and other entries are skipped. It does not change the polling budget other than counting as one request. The readings are fitted in memory and discarded; only the fitted numbers are saved.
+
+## Other Nightscout sites
+
+Since 1.2.0 any HTTPS Nightscout site works, not only Gluroo. The same read-only endpoints are used (`entries`, `devicestatus`, and on PCs without tconnectsync, `treatments?count=5`).
+
+- Address: `https://host[:port][/path]`. Plain HTTP, user info, queries, fragments, percent-escapes and any `api` path segment are refused.
+- Credentials: the site's `API_SECRET` (sent as its SHA-1 in `api-secret`, as with Gluroo), or an access token from **Admin Tools**, sent as `Authorization: Bearer <token>` ([Nightscout API v1 security](https://github.com/nightscout/cgm-remote-monitor/wiki/API-v1-Security)). A token with only the **readable** role is enough and is the recommended choice, because the API secret grants write access.
+- IOB: Gluroo `glurooIob`, Loop `loop.iob.iob`, or AndroidAPS/Trio/OpenAPS `openaps.iob.iob` from the newest device status.
+- Gluroo's 5,000-a-day limit does not apply to other sites, but the same pacing (one poll per CGM reading, never closer than 2 minutes) is used everywhere.
+
 ## Verification boundary
 
-Documentation compatibility is confirmed. Mocked HTTP tests exercise the implemented request, parser, authentication placement, errors, and response size limit. Native Windows checks exercise overlay behavior and encryption. **A live authenticated account request has not been tested because no account credentials were supplied.** On the user's first connection, a successful authenticated GET and valid CGM response verify account access; an empty array confirms endpoint access but awaits readings.
+Documentation compatibility is confirmed. Mocked HTTP tests exercise the implemented request, parser, authentication placement, errors, and response size limit. Native Windows checks exercise overlay behavior and encryption. The Gluroo path (api-secret header, entries, devicestatus, treatments, and the 30-day history request used by the fit) has run against a live Gluroo account since October 2026. **The Nightscout access-token path has been tested only against mocked responses**, not a live Nightscout site; the first connection in Settings verifies it, since a wrong token or role answers 401.
 
-HTTPS certificate validation uses Windows defaults. Redirects are disabled. The application rejects token-bearing URLs and origins outside Gluroo's documented hostname pattern. It never posts data, probes undocumented routes, bypasses certificate validation, or sends a credential in a query string. Error text and response bodies are not logged.
+HTTPS certificate validation uses Windows defaults. Redirects are disabled. The application rejects plain HTTP, user info, query strings, fragments, percent-escapes and API paths in the site address, and asks for confirmation before sending a credential to any address outside Gluroo's documented hostname pattern. It never posts data, probes undocumented routes, bypasses certificate validation, or sends a credential in a query string. Error text and response bodies are not logged.
 
 The application persists request cooldowns per origin before sending. Authentication failures pause until the connection credential changes. Network failures back off from two to fifteen minutes. Manual refresh respects these limits. Restarting preserves cooldowns and 429 pauses. Changing display settings does not reset the request budget.

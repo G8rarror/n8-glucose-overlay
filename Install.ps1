@@ -23,7 +23,7 @@ function Add-N8Shortcut([string]$folder) {
     $shortcut.TargetPath = $exe
     $shortcut.WorkingDirectory = $targetRoot
     $shortcut.IconLocation = "$exe,0"
-    $shortcut.Description = 'N8 Glucose Overlay for Gluroo Global Connect'
+    $shortcut.Description = 'N8 Glucose Overlay for Gluroo and Nightscout'
     $shortcut.Save()
 }
 Add-N8Shortcut ([Environment]::GetFolderPath('Programs'))

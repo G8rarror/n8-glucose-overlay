@@ -1,27 +1,29 @@
 # N8 Glucose for Android
 
-A home-screen widget (plus a small silent notification) showing Gluroo glucose, trend arrow, change per 5 minutes, a 20-minute estimate range, a low/high notice and insulin on board. It uses the same read-only Gluroo requests, estimate and notices as the Windows overlay.
+A home-screen widget (plus a small silent notification) showing glucose from Gluroo or any Nightscout site: trend arrow, change per 5 minutes, a 20-minute estimate range, a low/high notice and insulin on board. It uses the same read-only requests, estimate, fit and notices as the Windows overlay.
 
-**Secondary display only.** It never alerts, never changes anything in Gluroo, and never talks to the pump. Keep relying on Dexcom, Gluroo and pump alarms.
+**Secondary display only.** It never alerts, never changes anything on the site, and never talks to the pump. Keep relying on CGM, app and pump alarms.
 
 ## How it behaves
 
 - **Fetches only while the screen is on**, and immediately when the screen turns on. When the screen is off nobody can see the widget, so it makes no requests and uses almost no battery.
-- One glucose request per CGM reading (about every 5 minutes, never closer than 2 minutes), plus Gluroo's IOB at most every 10 minutes. Backs off on errors, stops on a rejected token, and pauses until 00:00 UTC if Gluroo's daily limit is hit. Gluroo allows 5,000 requests per account per day; each phone or PC running N8 uses a few hundred.
+- One glucose request per CGM reading (about every 5 minutes, never closer than 2 minutes), plus the site's IOB at most every 10 minutes. Backs off on errors, stops on a rejected credential, and pauses until 00:00 UTC if Gluroo's daily limit is hit. Gluroo allows 5,000 requests per account per day; each phone or PC running N8 uses a few hundred.
 - Android requires a visible notification for an app that keeps a widget this current. It is silent and low-priority, and doubles as a glance at the latest reading.
-- The Gluroo URL and token stay on the phone. The token is turned into the API secret header and stored encrypted with a key held in the phone's keystore. Nothing is backed up or transferred to a new phone.
+- The URL and credential stay on the phone. An API secret is turned into its SHA-1 header; an access token is kept as is and sent as a bearer token. Either is stored encrypted with a key held in the phone's keystore. Nothing is backed up or transferred to a new phone.
 
 ## Install
 
 Android 8.0 or newer. The app is installed from an APK file, not the Play Store.
 
-1. Copy `N8-Glucose-Android-1.1.0.apk` to the phone (USB cable, Google Drive, or email to yourself).
+1. Copy `N8-Glucose-Android-1.2.0.apk` to the phone (USB cable, Google Drive, or email to yourself).
 2. Open it on the phone. Android asks to allow installs from that source (Files, Drive, or Gmail); allow it for this install. Google Play Protect may warn that it does not recognise the app; choose **Install anyway**.
-3. Open **N8 Glucose**, enter the Gluroo Nightscout URL (`https://your-id.ns.gluroo.com`) and the **API Secret Token**, and tap **Save and start**. The app makes one test request and reports whether Gluroo accepted it. Allow notifications when asked.
+3. Open **N8 Glucose**, enter the site URL (Gluroo: `https://your-id.ns.gluroo.com`; Nightscout: your site address), choose the credential type (**API secret**, the 40-character **API secret header**, or a Nightscout **read-only access token** from Admin Tools, which is the safest choice), paste it, and tap **Save and start**. For an address that is not Gluroo's, the app asks you to confirm the site first. It makes one test request and reports whether the site accepted it. Allow notifications when asked.
 4. Add the widget: long-press the home screen › **Widgets** › **N8 Glucose**, or tap **Add widget to home screen** in the app. It can be resized.
 5. On phones that close background apps aggressively (Samsung, Xiaomi, OnePlus and others), tap **Battery settings for N8 Glucose** and set battery use to **Unrestricted**.
 
 It restarts itself after a reboot. **Stop** pauses it; **Forget connection** removes the URL and token from the phone. Uninstall like any app.
+
+**Fit estimate to my data** (in the app) fits the 20-minute estimate to the person's own last 30 days, exactly as the Windows overlay does: one download of a few MB (use Wi-Fi if data is limited), fitted on the phone, nothing uploaded, readings not kept. It scores itself on weeks it was not fitted on and is only offered when it beats the built-in damped trend overall and in at least three of four weeks. Until then, and after **Stop using fitted estimate**, the damped trend is shown. Refit about monthly. Low and high notices always use the damped trend.
 
 ## Widget states
 
@@ -30,10 +32,10 @@ It restarts itself after a reboot. **Stop** pauses it; **Forget connection** rem
 | `CURRENT` (teal) | Latest reading is under 10 minutes old. |
 | `STALE` (amber) | Latest reading is 10 minutes old or more; estimate and change are hidden. |
 | `OFFLINE` (red) | The last request failed; the line below says why. |
-| `est. ~178 (150–205) in 20m` | 20-minute estimate fitted to her own readings (same as the Windows overlay), with a range that held the later reading about 80% of the time. `est. — noisy readings` when readings are chaotic. |
+| `est. ~178 (150–205) in 20m` | 20-minute estimate with a range that should hold the later reading about 80% of the time: the damped trend, or the fitted estimate once one is in use (same as the Windows overlay). `est. — noisy readings` when readings are chaotic. |
 | `Heading below 70 in ~15m · estimate` | Amber notice when the estimate reaches 70 within 30 minutes while falling. Not an alarm. |
 | `Low possible now · check finger stick` | CGM at or below 85 and falling (or at or below 70 and not rising): in a fast fall the real level can be well below the CGM. |
-| `IOB 1.35 u` | Gluroo's insulin on board, hidden once 25 minutes old. Only as current as the pump data in Gluroo (Tandem uploads about hourly). |
+| `IOB 1.35 u` | The site's insulin on board (Gluroo, Loop, AndroidAPS, Trio or OpenAPS), hidden once 25 minutes old. Only as current as the pump data on the site (Tandem uploads about hourly). |
 
 ## Build from source
 

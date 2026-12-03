@@ -28,13 +28,13 @@ namespace N8
             var connection = Page(tabs, "Connection");
             var appearance = Page(tabs, "Overlay");
             var about = Page(tabs, "About");
-            Heading(connection, "Connect to Gluroo", 20);
-            LabelAt(connection, "Use the Nightscout base URL and API credential from Gluroo.\nConnections → DIY / Nightscout (Loop).", 56, 55);
-            LabelAt(connection, "Nightscout URL", 118, 24);
+            Heading(connection, "Connect to Nightscout", 20);
+            LabelAt(connection, "Gluroo: Connections → DIY / Nightscout (Loop) gives the URL and API secret.\nOwn Nightscout: your site address, plus a read-only access token (Admin Tools).", 56, 55);
+            LabelAt(connection, "Nightscout or Gluroo URL", 118, 24);
             server.SetBounds(24, 145, 540, 28); server.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; connection.Controls.Add(server);
             LabelAt(connection, "Credential format", 184, 24);
             credentialType.SetBounds(24, 211, 330, 30); credentialType.DropDownStyle = ComboBoxStyle.DropDownList;
-            credentialType.Items.AddRange(new object[] { "API Secret Token (plain)", "API Secret Header (SHA-1)" }); credentialType.SelectedIndex = 0; connection.Controls.Add(credentialType);
+            credentialType.Items.AddRange(new object[] { "API secret (plain)", "API secret header (40-character SHA-1)", "Read-only access token (Nightscout)" }); credentialType.SelectedIndex = 0; connection.Controls.Add(credentialType);
             secret.SetBounds(24, 253, 540, 28); secret.UseSystemPasswordChar = true; secret.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; connection.Controls.Add(secret);
             showSecret.Text = "Show credential"; showSecret.SetBounds(24, 288, 180, 28); showSecret.CheckedChanged += delegate { secret.UseSystemPasswordChar = !showSecret.Checked; }; connection.Controls.Add(showSecret);
             var forget = new Button { Text = "Forget credential", Location = new Point(390, 288), Size = new Size(174, 30) };
@@ -62,9 +62,9 @@ namespace N8
             locked.Text = "Lock position and pass clicks through"; locked.SetBounds(235, 425, 330, 30); appearance.Controls.Add(locked);
 
             Heading(about, "Small window. Clear context.", 20);
-            LabelAt(about, "Version 1.1.0 · Native Windows desktop app\n\nTray: settings, show / hide, move / lock, refresh, exit.\nDrag in move mode, then lock to restore click-through.\nPanel opacity 0% leaves only the text visible.\nPosition is kept within a connected display.\n\nWorks over desktop and borderless-windowed games.\nExclusive fullscreen and protected game surfaces may cover it.\n\nSecondary display only. Use your CGM or meter for treatment\ndecisions. This app supplies no alarms or dosing advice.\n\nGGC is experimental. Readings can be delayed or unavailable.\nThe displayed time is the measurement time in your local zone.\nCredentials are encrypted with Windows DPAPI for your user.\nNo glucose history, credentials, or response bodies are logged.", 65, 345);
-            var link = new LinkLabel { Text = "Gluroo Global Connect API documentation", Location = new Point(24, 422), AutoSize = true };
-            link.LinkClicked += delegate { System.Diagnostics.Process.Start("https://gluroo.com/support/gluroo-global-connect-ggc-nightscout-compatible-api/"); }; about.Controls.Add(link);
+            LabelAt(about, "Version 1.2.0 · Native Windows desktop app\n\nTray: settings, show / hide, move / lock, refresh, exit.\nDrag in move mode, then lock to restore click-through.\nPanel opacity 0% leaves only the text visible.\nPosition is kept within a connected display.\n\nWorks over desktop and borderless-windowed games.\nExclusive fullscreen and protected game surfaces may cover it.\n\nSecondary display only. Use your CGM or meter for treatment\ndecisions. This app supplies no alarms or dosing advice.\n\nWorks with Gluroo and Nightscout. Readings can be delayed.\nThe displayed time is the measurement time in your local zone.\nCredentials are encrypted with Windows DPAPI for your user.\nNo credentials are logged; readings stay on this PC.", 65, 345);
+            var link = new LinkLabel { Text = "Nightscout security and access tokens", Location = new Point(24, 422), AutoSize = true };
+            link.LinkClicked += delegate { System.Diagnostics.Process.Start("https://nightscout.github.io/nightscout/security/"); }; about.Controls.Add(link);
 
             var footer = new Panel { Dock = DockStyle.Bottom, Width = 620, Height = 96, BackColor = Color.White };
             feedback.SetBounds(24, 8, 572, 36); feedback.Font = new Font("Segoe UI", 9); feedback.ForeColor = Color.FromArgb(145, 62, 42); feedback.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top; footer.Controls.Add(feedback);
@@ -87,8 +87,10 @@ namespace N8
                 string inputServer = server.Text.Trim();
                 next.Server = inputServer.Length == 0 && demo.Checked ? "" : Credentials.ValidateServer(inputServer);
                 if (clearCredential) next.ProtectedCredential = null;
-                if (secret.Text.Length > 0) next.ProtectedCredential = Credentials.Protect(Credentials.Header(secret.Text, credentialType.SelectedIndex == 1));
+                if (secret.Text.Length > 0) next.ProtectedCredential = Credentials.Protect(credentialType.SelectedIndex == 2 ? Credentials.AccessToken(secret.Text) : Credentials.Header(secret.Text, credentialType.SelectedIndex == 1));
                 else if (next.Server != app.Config.Server && !string.IsNullOrEmpty(next.Server)) throw new ArgumentException("Enter the credential for this URL.");
+                if (!string.IsNullOrEmpty(next.Server) && next.Server != app.Config.Server && !Credentials.IsGluroo(next.Server) &&
+                    MessageBox.Show(this, "N8 will send your credential to " + next.Server + ".\n\nOnly continue if this is your own Nightscout site.", "Confirm Nightscout site", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
                 if (!demo.Checked && !clearCredential && string.IsNullOrEmpty(next.ProtectedCredential)) throw new ArgumentException("Enter an API credential or turn on the offline demo.");
                 next.X = (int)x.Value; next.Y = (int)y.Value; next.ScalePercent = (int)scale.Value; next.PanelOpacity = (int)opacity.Value;
                 next.StaleMinutes = (int)stale.Value; next.PollSeconds = (int)poll.Value; next.Mmol = units.SelectedIndex == 1; next.Locked = locked.Checked;

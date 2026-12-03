@@ -23,8 +23,8 @@ namespace N8
         public GlurooClient() : this(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate }) { }
         internal GlurooClient(HttpMessageHandler handler)
         {
-            http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("N8GlucoseOverlay/1.1");
+            http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(130) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("N8GlucoseOverlay/1.2");
             http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
         }
         /// <summary>Records requested by the one-off treatments check. Only used by --treatments-check.</summary>
@@ -52,19 +52,32 @@ namespace N8
         {
             return GetAsync(server, header, "/api/v1/treatments.json?count=" + TreatmentsCount, TreatmentsMaxBytes, cancel);
         }
-        private async Task<string> GetAsync(string server, string header, string pathAndQuery, int maxBytes, CancellationToken cancel)
+        /// <summary>Days of history the "fit to my data" step downloads, and the most it will read.</summary>
+        public const int FitDays = 30, HistoryMaxBytes = 16 * 1024 * 1024;
+        /// <summary>CGM entries since a time, for fitting the estimate. One GET, only when the user asks for a fit.</summary>
+        public Task<string> FetchHistoryJsonAsync(string server, string header, DateTimeOffset since, CancellationToken cancel)
+        {
+            int count = (int)Math.Ceiling((DateTimeOffset.UtcNow - since).TotalDays * 300) + 50;
+            return GetAsync(server, header, "/api/v1/entries.json?count=" + count + "&find[date][$gte]=" + since.ToUnixTimeMilliseconds(), HistoryMaxBytes, cancel, 120);
+        }
+        private async Task<string> GetAsync(string server, string header, string pathAndQuery, int maxBytes, CancellationToken cancel, int seconds = 15)
         {
             server = Credentials.ValidateServer(server);
-            header = Credentials.Header(header, true);
+            header = Credentials.Credential(header);
             using (var request = new HttpRequestMessage(HttpMethod.Get, server + pathAndQuery))
             {
-                request.Headers.Add("api-secret", header);
-                using (var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false))
+                // An access token goes in the Authorization header (never the URL, where server logs would keep it); a secret as the SHA-1 api-secret header.
+                if (Credentials.IsToken(header)) request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", header.Substring(Credentials.TokenPrefix.Length));
+                else request.Headers.Add("api-secret", header);
+                using (var headersTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                {
+                headersTimeout.CancelAfter(TimeSpan.FromSeconds(seconds));
+                using (var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headersTimeout.Token).ConfigureAwait(false))
                 {
                     if (!response.IsSuccessStatusCode) throw new ApiException((int)response.StatusCode);
                     using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel))
                     {
-                        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                        timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
                         if (response.Content.Headers.ContentLength > maxBytes) throw new FormatException("Response too large.");
                         using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
                         using (var buffer = new MemoryStream())
@@ -79,6 +92,7 @@ namespace N8
                             return Encoding.UTF8.GetString(buffer.ToArray());
                         }
                     }
+                }
                 }
             }
         }

@@ -10,39 +10,79 @@ import java.security.MessageDigest
 
 class ApiException(val status: Int) : Exception("HTTP $status")
 
-/** Read-only Gluroo (Nightscout-compatible) client. Only GET requests, only the documented endpoints the PC overlay uses. */
+/**
+ * Read-only Nightscout client for Gluroo or any Nightscout site. Only GET requests, only the documented endpoints the
+ * PC overlay uses (src/GlurooClient.cs; keep in step).
+ */
 object Gluroo {
-    private val HOST = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.ns\\.gluroo\\.com$", RegexOption.IGNORE_CASE)
+    private val GLUROO_HOST = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.ns\\.gluroo\\.com$", RegexOption.IGNORE_CASE)
     private val HEX40 = Regex("^[0-9a-fA-F]{40}$")
+    private val PATH = Regex("^(/[A-Za-z0-9._~-]+)*/?$")
+    private val API_SEGMENT = Regex("(^|/)api(/|$)", RegexOption.IGNORE_CASE)
+    private val TOKEN = Regex("^[A-Za-z0-9._~-]{4,256}$")
     const val HISTORY_COUNT = 6
+    /** Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header. */
+    const val TOKEN_PREFIX = "token:"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.2.0"
 
-    /** Accepts only the exact https://your-id.ns.gluroo.com base URL. */
+    /**
+     * Any HTTPS Nightscout site, optionally on another port or under a path. Never plain HTTP, user info, a query,
+     * a fragment or an API path. Returns https://host[:port][/path] without a trailing slash.
+     */
     fun validateServer(text: String): String {
-        val uri = try { URI(text.trim()) } catch (e: Exception) { null }
+        val trimmed = text.trim()
+        val uri = try { URI(trimmed) } catch (e: Exception) { null }
         val host = uri?.host
-        if (uri == null || uri.scheme != "https" || uri.port != -1 || uri.rawUserInfo != null || uri.rawQuery != null ||
-            uri.rawFragment != null || !(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") || host == null || !HOST.matches(host))
-            throw IllegalArgumentException("Enter the exact Gluroo Nightscout URL, such as https://your-id.ns.gluroo.com")
-        return "https://" + host.lowercase()
+        val path = uri?.rawPath ?: ""
+        if (uri == null || trimmed.contains('%') || uri.scheme != "https" || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+            host == null || !PATH.matches(path) || API_SEGMENT.containsMatchIn(path))
+            throw IllegalArgumentException("Enter the HTTPS address of your Nightscout site, such as https://your-id.ns.gluroo.com or https://yoursite.example.com, with no token or API path.")
+        return "https://" + host.lowercase() + (if (uri.port != -1 && uri.port != 443) ":${uri.port}" else "") + path.trimEnd('/')
     }
 
-    /** The api-secret header: SHA-1 of the plain API Secret Token, or the 40-character header itself. */
+    fun isGluroo(server: String?): Boolean {
+        val uri = try { URI(server ?: return false) } catch (e: Exception) { return false }
+        return uri.scheme == "https" && (uri.port == -1 || uri.port == 443) && (uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") && uri.host != null && GLUROO_HOST.matches(uri.host)
+    }
+
+    fun sourceName(server: String?) = if (isGluroo(server)) "Gluroo" else "Nightscout"
+
+    /** The api-secret header: SHA-1 of the plain API secret, or the 40-character header itself. */
     fun header(input: String, alreadyHashed: Boolean): String {
         val text = input.trim()
         if (alreadyHashed) {
-            require(HEX40.matches(text)) { "The API Secret Header must be exactly 40 hexadecimal characters." }
+            require(HEX40.matches(text)) { "The API secret header must be exactly 40 hexadecimal characters." }
             return text.lowercase()
         }
-        require(text.isNotEmpty() && text.length <= 512 && text.none { it.isISOControl() }) { "Enter the API Secret Token from Gluroo." }
+        require(text.isNotEmpty() && text.length <= 512 && text.none { it.isISOControl() }) { "Enter the API secret." }
         return MessageDigest.getInstance("SHA-1").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
+
+    /** A Nightscout access token from Admin Tools, such as readable-0123456789abcdef. */
+    fun accessToken(input: String): String {
+        val text = input.trim().removePrefix(TOKEN_PREFIX)
+        require(TOKEN.matches(text)) { "Enter the access token exactly as Nightscout's Admin Tools shows it, such as readable-0123456789abcdef." }
+        return TOKEN_PREFIX + text
+    }
+
+    fun isToken(credential: String) = credential.startsWith(TOKEN_PREFIX)
+
+    /** Checks a stored credential: a 40-character api-secret header, or a prefixed access token. */
+    fun credential(stored: String) = if (isToken(stored)) accessToken(stored) else header(stored, true)
 
     fun entries(server: String, header: String, now: Long): Reading? =
         Reading.parse(get(server, header, "/api/v1/entries.json?count=$HISTORY_COUNT"), now)
 
-    /** Gluroo's own insulin on board, or null if it reports none. */
+    /** CGM entries since a time, for fitting the estimate. One GET, only when someone asks for a fit. */
+    fun history(server: String, header: String, sinceMillis: Long, now: Long): String {
+        val count = Math.ceil((now - sinceMillis) / 86_400_000.0 * 300).toInt() + 50
+        return get(server, header, "/api/v1/entries.json?count=$count&find%5Bdate%5D%5B%24gte%5D=$sinceMillis", 16 * 1024 * 1024, 120_000)
+    }
+
+    /** Insulin on board as the site reports it, or null if it reports none. */
     fun iob(server: String, header: String): Double? = parseIob(get(server, header, "/api/v1/devicestatus.json?count=1"))
 
+    /** Gluroo: glurooIob. Loop: loop.iob.iob. AndroidAPS, Trio and OpenAPS: openaps.iob.iob (an object, or a list whose first entry is now). */
     fun parseIob(json: String): Double? {
         val trimmed = json.trim()
         val obj: JSONObject = when {
@@ -50,23 +90,39 @@ object Gluroo {
             trimmed.startsWith("{") -> JSONObject(trimmed)
             else -> throw IllegalArgumentException("Invalid JSON")
         }
-        if (!obj.has("glurooIob") || obj.isNull("glurooIob")) return null
-        val iob = obj.get("glurooIob").toString().toDoubleOrNull() ?: throw IllegalArgumentException("IOB not a number")
+        val value: Any = (if (obj.has("glurooIob") && !obj.isNull("glurooIob")) obj.get("glurooIob") else null)
+            ?: dig(obj, "loop", "iob", "iob") ?: dig(obj, "openaps", "iob", "iob") ?: return null
+        val iob = value.toString().toDoubleOrNull() ?: throw IllegalArgumentException("IOB not a number")
         require(iob in -10.0..100.0) { "Implausible IOB" }
         return iob
     }
 
-    private fun get(server: String, header: String, path: String, maxBytes: Int = 65536): String {
-        val connection = URL(server + path).openConnection() as HttpURLConnection
+    private fun dig(obj: JSONObject, vararg keys: String): Any? {
+        var at: Any? = obj
+        for (key in keys) {
+            if (at is JSONArray) at = if (at.length() > 0) at.opt(0) else null
+            val map = at as? JSONObject ?: return null
+            if (!map.has(key) || map.isNull(key)) return null
+            at = map.get(key)
+        }
+        return if (at is JSONObject || at is JSONArray) null else at
+    }
+
+    private fun get(server: String, header: String, path: String, maxBytes: Int = 65536, timeoutMs: Int = 15_000): String {
+        val base = validateServer(server)
+        val credential = credential(header)
+        val connection = URL(base + path).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "GET"
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.connectTimeout = 15_000
-            connection.readTimeout = 15_000
-            connection.setRequestProperty("api-secret", header)
+            connection.readTimeout = timeoutMs
+            // An access token goes in the Authorization header, never the URL (server logs keep URLs).
+            if (isToken(credential)) connection.setRequestProperty("Authorization", "Bearer " + credential.removePrefix(TOKEN_PREFIX))
+            else connection.setRequestProperty("api-secret", credential)
             connection.setRequestProperty("Accept", "application/json")
-            connection.setRequestProperty("User-Agent", "N8GlucoseAndroid/1.1.0")
+            connection.setRequestProperty("User-Agent", USER_AGENT)
             val status = connection.responseCode
             if (status != 200) throw ApiException(status)
             connection.inputStream.use { input ->

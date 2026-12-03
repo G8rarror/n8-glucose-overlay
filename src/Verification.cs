@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -33,19 +34,63 @@ namespace N8
             try { action(); } catch (ArgumentException) { rejected = true; } catch (FormatException) { rejected = true; }
             Check(rejected, name);
         }
+        /// <summary>Deterministic made-up CGM trace, one reading every 5 minutes. Identical in android/.../TrendTest.kt, so both fits can be compared exactly.</summary>
+        internal static List<Reading> Synthetic(int days)
+        {
+            var list = new List<Reading>();
+            ulong s = 12345;
+            Func<double> next = delegate { s = unchecked(s * 6364136223846793005UL + 1442695040888963407UL); return (s >> 11) / 9007199254740992.0 - 0.5; };
+            double g = 120, v = 0;
+            var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            for (int i = 0; i < days * 288; i++)
+            {
+                v = 0.9 * v + 0.6 * next() - 0.002 * (g - 130);
+                g = Math.Max(45, Math.Min(380, g + 5 * v));
+                list.Add(new Reading { Mgdl = (int)Math.Floor(g + 6 * next() + 0.5), Time = t0.AddMinutes(5 * i) });
+            }
+            return list;
+        }
+        private static void FitChecks(string folder)
+        {
+            var fit = ModelFitter.Fit(Synthetic(21));
+            Check(fit.Model != null && fit.Model.IsValid() && fit.Samples > 5000 && fit.Days > 20, "Fit runs on three weeks of readings and gives a plausible model");
+            Check(fit.Model != null && Math.Abs(fit.Model.FittedMiss - fit.Model.DampedMiss) < 50 && fit.Model.WeeksBetter >= 0 && fit.Model.WeeksBetter <= 4, "Fit scores itself on weeks it was not fitted on");
+            var shortFit = ModelFitter.Fit(Synthetic(10));
+            Check(!shortFit.Usable && shortFit.Reason.StartsWith("Not enough history"), "Fit refuses under two weeks of history");
+            Check(!ModelFitter.Fit(new List<Reading>()).Usable, "Fit refuses no history");
+            var root = Path.Combine(folder, "fit-profile");
+            FittedModelStore.Save(root, LearnedEstimate.Reference);
+            var back = FittedModelStore.Load(root);
+            Check(back != null && back.IsValid() && back.Coefficients[1] == LearnedEstimate.Reference.Coefficients[1] && back.Fitted != null, "Saved fit loads back");
+            File.WriteAllText(Path.Combine(root, FittedModelStore.FileName), "{\"Coefficients\":[1,2]}");
+            Check(FittedModelStore.Load(root) == null, "A damaged saved fit is ignored (damped trend shown)");
+            FittedModelStore.Delete(root);
+            Check(FittedModelStore.Load(root) == null, "Deleted fit is gone");
+            if (fit.Model != null)
+                File.WriteAllText(Path.Combine(folder, "synthetic-fit.txt"), string.Join(" ", fit.Model.Coefficients.Select(c => c.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture))) + "\r\n" +
+                    string.Join(" ", fit.Model.Low10.Concat(fit.Model.High90).Select(c => c.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))) + "\r\n" + fit.Samples + " " + fit.Model.FittedMiss + " " + fit.Model.DampedMiss + " " + fit.Model.WeeksBetter + "\r\n");
+        }
         public static int Run(string[] args)
         {
             string folder = Folder(args);
             try
             {
                 Check(Credentials.ValidateServer("https://test.ns.gluroo.com/") == "https://test.ns.gluroo.com", "Normalize genuine Gluroo origin");
-                foreach (string url in new[] { "http://test.ns.gluroo.com", "https://test.ns.gluroo.com.evil.test", "https://evil.test", "https://secret@test.ns.gluroo.com", "https://test.ns.gluroo.com?token=secret", "https://test.ns.gluroo.com/api/v1/", "https://test.ns.gluroo.com:444", "https://test.ns.gluroo.com/#secret" })
+                Check(Credentials.ValidateServer("https://My.Nightscout.example:8443/cgm/") == "https://my.nightscout.example:8443/cgm" && Credentials.ValidateServer("https://ns.example.org") == "https://ns.example.org", "Any HTTPS Nightscout site, with port or path prefix, normalized");
+                Check(Credentials.IsGluroo("https://test.ns.gluroo.com") && !Credentials.IsGluroo("https://test.ns.gluroo.com.evil.test") && !Credentials.IsGluroo("https://ns.example.org") && Credentials.SourceName("https://ns.example.org") == "Nightscout", "Gluroo addresses recognized; others are asked to confirm");
+                foreach (string url in new[] { "http://test.ns.gluroo.com", "http://ns.example.org", "ftp://ns.example.org", "https://secret@test.ns.gluroo.com", "https://test.ns.gluroo.com?token=secret", "https://ns.example.org/?token=secret", "https://test.ns.gluroo.com/api/v1/", "https://ns.example.org/cgm/api", "https://ns.example.org/a%2Fb", "https://test.ns.gluroo.com/#secret", "not a url" })
                     Reject(delegate { Credentials.ValidateServer(url); }, "Reject unsafe origin: " + url.Replace("secret", "example"));
                 string header = Credentials.Header("test", false);
                 Check(header == "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", "SHA-1 header matches known vector");
                 Check(Credentials.Header(header.ToUpperInvariant(), true) == header, "Pasted SHA-1 header is not hashed again");
                 Reject(delegate { Credentials.Header("", false); }, "Empty token rejected");
                 Reject(delegate { Credentials.Header("not-hex", true); }, "Malformed SHA-1 rejected");
+                string token = Credentials.AccessToken(" readable-0123456789abcdef ");
+                Check(token == "token:readable-0123456789abcdef" && Credentials.IsToken(token) && Credentials.Credential(token) == token && !Credentials.IsToken(header), "Access token kept apart from the api-secret header");
+                Check(Credentials.Unprotect(Credentials.Protect(token)) == token, "Access token survives DPAPI round trip");
+                Reject(delegate { Credentials.AccessToken("has space"); }, "Access token with a space rejected");
+                Reject(delegate { Credentials.AccessToken("https://ns.example.org/?token=x"); }, "Pasted URL is not taken as an access token");
+                Reject(delegate { Credentials.Credential("token:"); }, "Empty stored access token rejected");
                 string protectedValue = Credentials.Protect(header);
                 Check(protectedValue != header && Credentials.Unprotect(protectedValue) == header, "Windows CurrentUser DPAPI round trip");
                 var settings = new Settings { Server = "https://test.ns.gluroo.com", ProtectedCredential = protectedValue, X = -123, Mmol = true };
@@ -84,6 +129,8 @@ namespace N8
                     for (int i = 0; i < values.Length; i++) parts.Add("{\"sgv\":" + values[i] + ",\"date\":" + (ms - i * stepMinutes * 60000L) + "}");
                     return "[" + string.Join(",", parts) + "]";
                 };
+                // The estimate checks below use the developer's reference fit; without a fit everyone sees the damped trend (checked after).
+                LearnedEstimate.Current = LearnedEstimate.Reference;
                 var rising = Reading.Parse(series(new[] { 130, 120, 110, 100, 90, 80 }, 5), now);
                 Check(rising.Delta == 10 && rising.DeltaText(false) == "+10", "Delta is change since previous reading");
                 Check(rising.LinearForecast.HasValue && Math.Abs(rising.LinearForecast.Value - 170) < 0.01, "Straight line: steady rise of 2 mg/dL/min projects +40 in 20 minutes");
@@ -121,13 +168,16 @@ namespace N8
                 var uneven = Reading.Parse(series(new[] { 100, 100, 111, 111, 128, 150 }, 5), now);
                 double m1, l1, h1, m4, l4, h4;
                 var unevenWindow = Reading.ParseAll(series(new[] { 100, 100, 111, 111, 128, 150 }, 5), now);
-                LearnedEstimate.Estimate(unevenWindow, -2, 1, out m1, out l1, out h1); LearnedEstimate.Estimate(unevenWindow, -2, 4, out m4, out l4, out h4);
+                LearnedEstimate.Estimate(LearnedEstimate.Reference, unevenWindow, -2, 1, out m1, out l1, out h1); LearnedEstimate.Estimate(LearnedEstimate.Reference, unevenWindow, -2, 4, out m4, out l4, out h4);
                 Check(!uneven.Noisy && uneven.Forecast != null && m1 == m4 && h4 - l4 > 1.9 * (h1 - l1), "Uneven fall keeps the estimate; rough readings widen the range");
                 var steady = Reading.Parse(series(new[] { 120, 120, 120, 120, 120, 120 }, 5), now);
                 Check(steady.Forecast > 118 && steady.Forecast < 128 && steady.ForecastLow < 105 && steady.ForecastHigh > 135, "Fitted estimate: flat at 120 stays near 120 with a range of about -19 to +22");
                 var dampedOnly = TrendModel.Default.Copy(); dampedOnly.Learned = false;
                 var highFlat = Reading.Parse(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now);
                 Check(highFlat.Forecast < 255 && Reading.AnalyzeNewest(Reading.ParseAll(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now), dampedOnly).Forecast > 259, "Fitted estimate expects a flat high to come down; the damped trend alone does not");
+                LearnedEstimate.Current = null;
+                Check(Reading.Parse(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now).Forecast > 259, "Without a fit, the shown estimate is the damped trend (the default for everyone)");
+                FitChecks(folder);
                 var logLines = new List<string> { ForecastLog.Header };
                 for (int i = 0; i < 40; i++)
                 {
@@ -226,6 +276,21 @@ namespace N8
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[{\"sgv\":123,\"dateString\":\"2026-10-15T00:00:00Z\",\"trend\":4}]") };
             } };
             using (var client = new GlurooClient(stub)) Check((await client.FetchAsync("https://test.ns.gluroo.com", header, CancellationToken.None)).Mgdl == 123, "HTTP parsing integration");
+            var tokenStub = new Stub { Respond = delegate(HttpRequestMessage request)
+            {
+                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsoluteUri == "https://ns.example.org/cgm/api/v1/entries.json?count=6" && request.RequestUri.Query.IndexOf("readable", StringComparison.Ordinal) < 0, "Nightscout site under a path: same read-only endpoint, token not in the URL");
+                Check(request.Headers.Authorization != null && request.Headers.Authorization.Scheme == "Bearer" && request.Headers.Authorization.Parameter == "readable-0123456789abcdef" && !request.Headers.Contains("api-secret"), "Access token sent as a bearer token, without an api-secret header");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[{\"sgv\":124,\"dateString\":\"2026-10-15T00:00:00Z\",\"trend\":4}]") };
+            } };
+            using (var client = new GlurooClient(tokenStub)) Check((await client.FetchAsync("https://ns.example.org/cgm", "token:readable-0123456789abcdef", CancellationToken.None)).Mgdl == 124, "Access-token request integration");
+            var historyStub = new Stub { Respond = delegate(HttpRequestMessage request)
+            {
+                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/api/v1/entries.json" && Uri.UnescapeDataString(request.RequestUri.Query).Contains("find[date][$gte]=") && request.Content == null, "Fit history is one read-only GET of entries since a date");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") };
+            } };
+            using (var client = new GlurooClient(historyStub)) Check(await client.FetchHistoryJsonAsync("https://test.ns.gluroo.com", header, DateTimeOffset.UtcNow.AddDays(-30), CancellationToken.None) == "[]", "Fit history request integration");
+            Check(InsulinStatus.Parse("[{\"loop\":{\"iob\":{\"iob\":2.5}}}]", DateTimeOffset.UtcNow).Iob == 2.5 && InsulinStatus.Parse("[{\"openaps\":{\"iob\":[{\"iob\":0.75},{\"iob\":0.5}]}}]", DateTimeOffset.UtcNow).Iob == 0.75 &&
+                InsulinStatus.Parse("[{\"openaps\":{\"iob\":{\"iob\":1.2}}}]", DateTimeOffset.UtcNow).Iob == 1.2 && InsulinStatus.Parse("[{\"uploader\":{\"battery\":50}}]", DateTimeOffset.UtcNow) == null, "IOB read from Loop, AndroidAPS/Trio and OpenAPS device status too");
             var treatmentsStub = new Stub { Respond = delegate(HttpRequestMessage request)
             {
                 Check(request.Method == HttpMethod.Get && request.RequestUri.AbsoluteUri == "https://test.ns.gluroo.com/api/v1/treatments.json?count=100" && request.Content == null, "Treatments check is a single read-only GET of the documented endpoint");

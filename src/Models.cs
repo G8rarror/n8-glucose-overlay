@@ -39,16 +39,32 @@ namespace N8
 
     public static class Credentials
     {
+        /// <summary>
+        /// Any HTTPS Nightscout site: Gluroo (https://your-id.ns.gluroo.com) or a self-run or hosted Nightscout, optionally on
+        /// another port or under a path (reverse proxy). Never plain HTTP, user info, a query, a fragment, or an API path,
+        /// so a credential cannot be pasted into the address. Returns scheme://host[:port][/path] without a trailing slash.
+        /// </summary>
         public static string ValidateServer(string text)
         {
             Uri uri;
-            if (!Uri.TryCreate(text.Trim(), UriKind.Absolute, out uri) || uri.Scheme != "https" ||
-                !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.Query.Length != 0 ||
-                uri.Fragment.Length != 0 || uri.AbsolutePath != "/" ||
-                !Regex.IsMatch(uri.DnsSafeHost, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ns\.gluroo\.com\z", RegexOptions.IgnoreCase))
-                throw new ArgumentException("Enter the exact HTTPS Nightscout base URL from Gluroo, such as https://your-id.ns.gluroo.com. Do not include a token, API path, or proxy.");
-            return uri.GetLeftPart(UriPartial.Authority);
+            if (text == null || text.IndexOf('%') >= 0 || !Uri.TryCreate(text.Trim(), UriKind.Absolute, out uri) || uri.Scheme != "https" ||
+                uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+                !Regex.IsMatch(uri.AbsolutePath, @"\A(/[A-Za-z0-9._~-]+)*/?\z") ||
+                Regex.IsMatch(uri.AbsolutePath, @"(\A|/)api(/|\z)", RegexOptions.IgnoreCase))
+                throw new ArgumentException("Enter the HTTPS base address of your Nightscout site, such as https://your-id.ns.gluroo.com or https://yoursite.example.com. Do not include a token, API path, or query.");
+            return uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant() + uri.AbsolutePath.TrimEnd('/');
         }
+        /// <summary>True for Gluroo's own Nightscout-compatible addresses.</summary>
+        public static bool IsGluroo(string server)
+        {
+            Uri uri;
+            return !string.IsNullOrEmpty(server) && Uri.TryCreate(server, UriKind.Absolute, out uri) && uri.Scheme == "https" && uri.IsDefaultPort && uri.AbsolutePath == "/" &&
+                Regex.IsMatch(uri.DnsSafeHost, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ns\.gluroo\.com\z", RegexOptions.IgnoreCase);
+        }
+        /// <summary>"Gluroo" or "Nightscout", for status text.</summary>
+        public static string SourceName(string server) { return IsGluroo(server) ? "Gluroo" : "Nightscout"; }
+        /// <summary>Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header.</summary>
+        public const string TokenPrefix = "token:";
         public static string Header(string input, bool alreadyHashed)
         {
             input = input.Trim();
@@ -57,9 +73,20 @@ namespace N8
                 if (!Regex.IsMatch(input, @"\A[0-9a-fA-F]{40}\z")) throw new ArgumentException("The API Secret Header must contain exactly 40 hexadecimal characters.");
                 return input.ToLowerInvariant();
             }
-            if (input.Length < 1 || input.Length > 512 || input.Any(char.IsControl)) throw new ArgumentException("Enter the API Secret Token from Gluroo.");
+            if (input.Length < 1 || input.Length > 512 || input.Any(char.IsControl)) throw new ArgumentException("Enter the API secret.");
             using (var hash = SHA1.Create()) return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(input))).Replace("-", "").ToLowerInvariant();
         }
+        /// <summary>A Nightscout access token from Admin Tools (for example readable-0123456789abcdef); read-only when its role is "readable".</summary>
+        public static string AccessToken(string input)
+        {
+            input = (input ?? "").Trim();
+            if (input.StartsWith(TokenPrefix, StringComparison.Ordinal)) input = input.Substring(TokenPrefix.Length);
+            if (!Regex.IsMatch(input, @"\A[A-Za-z0-9._~-]{4,256}\z")) throw new ArgumentException("Enter the access token exactly as Nightscout's Admin Tools shows it, such as readable-0123456789abcdef.");
+            return TokenPrefix + input;
+        }
+        public static bool IsToken(string credential) { return credential != null && credential.StartsWith(TokenPrefix, StringComparison.Ordinal); }
+        /// <summary>Checks a stored credential: a 40-character api-secret header, or a prefixed access token.</summary>
+        public static string Credential(string stored) { return IsToken(stored) ? AccessToken(stored) : Header(stored, true); }
         public static string Protect(string header)
         {
             return Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(header), null, DataProtectionScope.CurrentUser));
@@ -67,7 +94,7 @@ namespace N8
         public static string Unprotect(string value)
         {
             var bytes = ProtectedData.Unprotect(Convert.FromBase64String(value), null, DataProtectionScope.CurrentUser);
-            try { return Header(Encoding.UTF8.GetString(bytes), true); }
+            try { return Credential(Encoding.UTF8.GetString(bytes)); }
             finally { Array.Clear(bytes, 0, bytes.Length); }
         }
     }
@@ -221,7 +248,7 @@ namespace N8
             newest.LinearForecast = intercept + slope * ForecastMinutes;
         }
         /// <summary>Contiguous readings (gaps of at most 7.5 minutes) within the given minutes of the newest; null if fewer than 3 or spanning under 9.5 minutes.</summary>
-        private static List<Reading> Window(List<Reading> readings, double minutes)
+        internal static List<Reading> Window(List<Reading> readings, double minutes)
         {
             var newest = readings[0];
             var window = new List<Reading> { newest };
@@ -279,7 +306,10 @@ namespace N8
             if (array == null) throw new FormatException("Expected a JSON array.");
             foreach (var item in array)
             {
-                var single = Parse(new JavaScriptSerializer { MaxJsonLength = 65536 }.Serialize(new[] { item }), now);
+                Reading single;
+                // Nightscout history can hold meter readings, calibrations and other non-CGM entries; skip them.
+                try { single = Parse(new JavaScriptSerializer { MaxJsonLength = 65536 }.Serialize(new[] { item }), now); }
+                catch (FormatException) { continue; }
                 if (single != null) all.Add(new Reading { Mgdl = single.Mgdl, Time = single.Time, Direction = single.Direction });
             }
             var ordered = new List<Reading>();
@@ -308,21 +338,21 @@ namespace N8
     public sealed class DisplayState
     {
         public Reading Reading;
-        public string Status = "Set up Gluroo from the tray";
+        public string Status = "Set up the connection from the tray";
         public bool Error;
         public bool Demo;
-        /// <summary>Gluroo IOB; null until fetched. Not shown once older than InsulinStatus.MaxShowMinutes.</summary>
+        /// <summary>Insulin on board from the site; null until fetched. Not shown once older than InsulinStatus.MaxShowMinutes.</summary>
         public InsulinStatus Insulin;
         /// <summary>Newest pump event Tandem holds, from the local tconnectsync log; null if unknown.</summary>
         public DateTimeOffset? PumpData;
         /// <summary>True when PumpData came from Gluroo's treatments (approximate, may read older) rather than the local tconnectsync log.</summary>
         public bool PumpDataApprox;
-        public void Accept(Reading reading)
+        public void Accept(Reading reading, string source = "Gluroo")
         {
             Error = false;
             if (reading == null) { Status = "No readings returned · waiting for CGM data"; return; }
             if (Reading != null && reading.Time < Reading.Time) { Status = "Server returned older data · last reading kept"; return; }
-            Reading = reading; Status = "Gluroo connected · click-through locked";
+            Reading = reading; Status = source + " connected · click-through locked";
         }
     }
 }

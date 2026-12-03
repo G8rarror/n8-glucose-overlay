@@ -34,20 +34,7 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
         fun parse(json: String, now: Long): Reading? {
             val array = try { JSONArray(json) } catch (e: Exception) { throw IllegalArgumentException("Expected a JSON array.") }
             val readings = ArrayList<Reading>()
-            for (i in 0 until array.length()) {
-                val entry = array.optJSONObject(i) ?: continue
-                if (entry.has("type") && entry.optString("type") != "sgv") continue
-                val sgv = entry.opt("sgv")?.toString()?.toIntOrNull() ?: continue
-                if (sgv < 1 || sgv > 1000) continue
-                val time = time(entry) ?: continue
-                if (time > now + 120_000) continue
-                var direction = entry.optString("direction", "").ifBlank { null }
-                if (direction == null) {
-                    val trend = entry.opt("trend")?.toString()?.toIntOrNull()
-                    if (trend != null && trend in TREND_NAMES.indices) direction = TREND_NAMES[trend]
-                }
-                readings.add(Reading(sgv, time, direction))
-            }
+            for (i in 0 until array.length()) entry(array.optJSONObject(i), now)?.let { readings.add(it) }
             if (array.length() > 0 && readings.isEmpty()) throw IllegalArgumentException("No valid CGM entry or timestamp.")
             if (readings.isEmpty()) return null
             // Newest first; drop duplicate uploads of the same sensor reading (within 30 seconds).
@@ -56,6 +43,32 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
                 if (ordered.isEmpty() || ordered.last().time - r.time >= 30_000) ordered.add(r)
             analyze(ordered)
             return ordered[0]
+        }
+
+        /** Every valid CGM reading in a Nightscout entries array, newest first and deduplicated; nothing analysed. Other entry kinds are skipped. */
+        fun parseAll(json: String, now: Long): List<Reading> {
+            val array = try { JSONArray(json) } catch (e: Exception) { throw IllegalArgumentException("Expected a JSON array.") }
+            val readings = ArrayList<Reading>()
+            for (i in 0 until array.length()) entry(array.optJSONObject(i), now)?.let { readings.add(it) }
+            val ordered = ArrayList<Reading>()
+            for (r in readings.sortedByDescending { it.time })
+                if (ordered.isEmpty() || ordered.last().time - r.time >= 30_000) ordered.add(r)
+            return ordered
+        }
+
+        private fun entry(entry: JSONObject?, now: Long): Reading? {
+            if (entry == null) return null
+            if (entry.has("type") && entry.optString("type") != "sgv") return null
+            val sgv = entry.opt("sgv")?.toString()?.toIntOrNull() ?: return null
+            if (sgv < 1 || sgv > 1000) return null
+            val time = time(entry) ?: return null
+            if (time > now + 120_000) return null
+            var direction = entry.optString("direction", "").ifBlank { null }
+            if (direction == null) {
+                val trend = entry.opt("trend")?.toString()?.toIntOrNull()
+                if (trend != null && trend in TREND_NAMES.indices) direction = TREND_NAMES[trend]
+            }
+            return Reading(sgv, time, direction)
         }
 
         private fun time(entry: JSONObject): Long? {
@@ -80,7 +93,7 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
         }
 
         /** Contiguous readings (gaps of at most 7.5 minutes) within the given minutes; null if fewer than 3 or spanning under 9.5 minutes. */
-        private fun window(readings: List<Reading>, minutes: Double): List<Reading>? {
+        internal fun window(readings: List<Reading>, minutes: Double): List<Reading>? {
             val newest = readings[0]
             val window = arrayListOf(newest)
             for (i in 1 until readings.size) {
@@ -115,8 +128,8 @@ object TrendModel {
 
     fun effectiveMinutes(h: Double) = DAMP_PER_MINUTE * (1 - DAMP_PER_MINUTE.pow(h)) / (1 - DAMP_PER_MINUTE)
 
-    /** window is newest first. */
-    fun apply(window: List<Reading>) {
+    /** window is newest first. model: the fitted estimate to show, or null for the damped trend. */
+    fun apply(window: List<Reading>, model: FittedModel? = LearnedEstimate.current) {
         val newest = window[0]
         val ordered = window.reversed()
         // Start from the first two readings (level and rate), so a fast rise or fall is not mistaken for noise.
@@ -153,10 +166,10 @@ object TrendModel {
         }
         val (mean, sd) = project(Reading.FORECAST_MINUTES.toDouble())
         newest.forecast = mean; newest.forecastLow = mean - RANGE_Z * sd; newest.forecastHigh = mean + RANGE_Z * sd
-        // The fitted estimate leans toward 120, partly because lows get treated; when the damped trend projects a low,
-        // keep the damped trend so the number never reads calmer than the low notice.
-        if (mean >= LOW_THRESHOLD) {
-            val (mid, low, high) = LearnedEstimate.estimate(window, v, scale)
+        // A fitted estimate leans toward the person's usual level, partly because lows get treated; when the damped trend
+        // projects a low, keep the damped trend so the number never reads calmer than the low notice.
+        if (model != null && mean >= LOW_THRESHOLD) {
+            val (mid, low, high) = LearnedEstimate.estimate(model, window, v, scale)
             newest.forecast = mid; newest.forecastLow = low; newest.forecastHigh = high
         }
         newest.lowNow = (newest.mgdl <= LOW_THRESHOLD && v <= 0) || (newest.mgdl <= CHECK_BELOW && v <= LOW_WARN_RATE)
@@ -169,35 +182,41 @@ object TrendModel {
 }
 
 /**
- * The shown 20-minute estimate and range, fitted to 30 days of her readings (same as src/Learned.cs on the PC; keep in step).
- * Out-of-sample average miss 16.6 mg/dL versus 18.4 for the damped trend. No "lows bounce back" term on purpose.
- * Low and high notices stay with the damped trend.
+ * The shown 20-minute estimate when a fitted model is in use (same as src/Learned.cs on the PC; keep in step).
+ * Low and high notices always stay with the damped trend. No "lows bounce back" term, on purpose: that bounce is
+ * someone treating the low, and an estimate that assumes treatment would talk itself out of warning.
  */
 object LearnedEstimate {
-    private const val INTERCEPT = 3.2571
-    private const val RATE = 7.7801
-    private const val RATE_SQUARED = -1.8074
-    private const val CURVATURE = -1.6791
-    private const val LAST_STEP = 2.9796
-    private const val LEVEL = -12.6265
-    private const val ABOVE_HIGH = 10.8305
-    private const val RATE_TIMES_LEVEL = -0.2176
-    /** 10th and 90th percentile misses by speed: under 0.5, 0.5-1, 1-2, 2+ mg/dL/min. */
-    private val LOW_10 = doubleArrayOf(-18.6, -19.6, -22.8, -37.2)
-    private val HIGH_90 = doubleArrayOf(21.6, 25.9, 35.2, 44.3)
+    const val FEATURE_COUNT = 8
 
-    /** window newest first and contiguous; rate from the Kalman filter; roughness widens the range. */
-    fun estimate(window: List<Reading>, rate: Double, roughness: Double): Triple<Double, Double, Double> {
+    /** The fitted model in use, or null to show the damped trend (the default for everyone until they fit one). */
+    @Volatile var current: FittedModel? = null
+
+    /** The developer's first fit (30 days to 11-26-2026); used by the tests, never by default. */
+    val REFERENCE = FittedModel(
+        doubleArrayOf(3.2571, 7.7801, -1.8074, -1.6791, 2.9796, -12.6265, 10.8305, -0.2176),
+        doubleArrayOf(-18.6, -19.6, -22.8, -37.2), doubleArrayOf(21.6, 25.9, 35.2, 44.3),
+        "2026-11-26T22:00:00Z", 30.0, 8443, 16.6, 18.4, 18.8, 4, 79)
+
+    /** window newest first and contiguous; rate from the Kalman filter. */
+    fun features(window: List<Reading>, rate: Double): DoubleArray {
         val newest = window[0]
         val g = newest.mgdl.toDouble()
         val lastStep = if (window.size > 1) (newest.mgdl - window[1].mgdl) / maxOf(1.0, (newest.time - window[1].time) / 60_000.0) else rate
-        val change = INTERCEPT + RATE * rate + RATE_SQUARED * rate * kotlin.math.abs(rate) / 2 + CURVATURE * bend(window) * 10 + LAST_STEP * lastStep +
-            LEVEL * (g - 120) / 100 + ABOVE_HIGH * maxOf(0.0, g - 200) / 100 + RATE_TIMES_LEVEL * rate * (g - 120) / 100
-        val mid = g + change
-        val speed = kotlin.math.abs(rate)
-        val b = if (speed < 0.5) 0 else if (speed < 1) 1 else if (speed < 2) 2 else 3
+        return doubleArrayOf(1.0, rate, rate * kotlin.math.abs(rate) / 2, bend(window) * 10, lastStep, (g - 120) / 100, maxOf(0.0, g - 200) / 100, rate * (g - 120) / 100)
+    }
+
+    fun speed(rate: Double): Int { val a = kotlin.math.abs(rate); return if (a < 0.5) 0 else if (a < 1) 1 else if (a < 2) 2 else 3 }
+
+    /** roughness widens the range as the damped trend's does. */
+    fun estimate(model: FittedModel, window: List<Reading>, rate: Double, roughness: Double): Triple<Double, Double, Double> {
+        val x = features(window, rate)
+        var change = 0.0
+        for (i in 0 until FEATURE_COUNT) change += model.coefficients[i] * x[i]
+        val mid = window[0].mgdl + change
+        val b = speed(rate)
         val widen = sqrt(maxOf(1.0, roughness))
-        return Triple(mid, mid + LOW_10[b] * widen, mid + HIGH_90[b] * widen)
+        return Triple(mid, mid + model.low10[b] * widen, mid + model.high90[b] * widen)
     }
 
     /** Second derivative (mg/dL/min²) of a least-squares quadratic; 0 with under 4 readings or under 15 minutes. */

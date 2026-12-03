@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -32,9 +33,62 @@ namespace N8
         private DateTimeOffset demoTime = DateTimeOffset.MinValue;
         private readonly bool quiet;
         private readonly ForecastLog forecastLog;
+        private readonly string root;
+        private readonly ToolStripMenuItem fitMenu, unfitMenu;
+        private bool fitting;
+        private string EstimateSummary()
+        {
+            var m = LearnedEstimate.Current;
+            if (m == null) return "Shown estimate: damped trend (built in). \"Fit estimate to my data…\" in the tray menu can fit one to this person's readings.";
+            var t = m.Fitted;
+            string text = "Shown estimate: fitted" + (t == null ? "" : " on " + t.Value.ToLocalTime().ToString("yyyy-MM-dd")) + " to " + m.Days.ToString("0", CultureInfo.InvariantCulture) +
+                " days of readings (average miss " + m.FittedMiss.ToString("0.0", CultureInfo.InvariantCulture) + " vs " + m.DampedMiss.ToString("0.0", CultureInfo.InvariantCulture) + " mg/dL for the damped trend).";
+            if (t != null && DateTimeOffset.UtcNow - t.Value > TimeSpan.FromDays(45)) text += " It is over 45 days old; refit it.";
+            return text;
+        }
+        private async Task FitAsync()
+        {
+            if (fitting) return;
+            if (Demo || header == null || string.IsNullOrEmpty(Config.Server)) { MessageBox.Show("Connect to Nightscout or Gluroo in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (policy.Unauthorized) { MessageBox.Show("The site rejected the saved credential. Update it in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (MessageBox.Show("N8 will download the last " + GlurooClient.FitDays + " days of CGM readings from " + Source + " (one request, a few MB), fit the 20-minute estimate to them on this PC, " +
+                "and show how it scores on weeks it was not fitted on before you decide to use it.\n\nNothing is uploaded and the downloaded readings are not kept. Low and high notices are not affected.\n\nContinue?",
+                "N8 · Fit estimate", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            fitting = true; UpdateMenus();
+            string title = "N8 · Fit estimate";
+            try
+            {
+                string json = await client.FetchHistoryJsonAsync(Config.Server, header, DateTimeOffset.UtcNow.AddDays(-GlurooClient.FitDays), CancellationToken.None);
+                var result = await Task.Run(() => ModelFitter.Fit(Reading.ParseAll(json, DateTimeOffset.UtcNow)));
+                string report = ModelFitter.Report(result, Config.Mmol);
+                if (!result.Usable) { MessageBox.Show(report + "\nThe shown estimate is unchanged.", title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+                if (MessageBox.Show(report + "\nShow the fitted estimate from now on?", title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                FittedModelStore.Save(root, result.Model);
+                LearnedEstimate.Current = result.Model;
+                MessageBox.Show("Done. The fitted estimate shows from the next reading. Refit about once a month.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (ApiException ex)
+            {
+                if (ex.StatusCode == 429) Failure(429, "Daily API limit · paused until 00:00 UTC");
+                MessageBox.Show(ex.StatusCode == 401 || ex.StatusCode == 403 ? "The site refused the history request (HTTP " + ex.StatusCode + "). Check the credential in Settings." :
+                    ex.StatusCode == 429 ? "The site's daily request limit is used up. Try again after 00:00 UTC." : "The site answered HTTP " + ex.StatusCode + ". Try again later.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (FormatException) { MessageBox.Show("The reply was not a list of CGM readings the fit could read (or it was over 16 MB).", title, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+            catch (Exception) { MessageBox.Show("Could not download or fit the history. Check the connection and try again later.", title, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+            finally { fitting = false; if (!exiting) UpdateMenus(); }
+        }
+        private void StopFitted()
+        {
+            if (MessageBox.Show("Go back to the built-in damped-trend estimate? The saved fit is deleted; you can fit again at any time.", "N8 · Fit estimate", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            try { FittedModelStore.Delete(root); LearnedEstimate.Current = null; }
+            catch (Exception) { MessageBox.Show("Could not delete the saved fit.", "N8 · Fit estimate"); }
+            UpdateMenus();
+        }
         public OverlayApp(string dataRoot, bool demo, bool quietMode)
         {
             quiet = quietMode;
+            root = dataRoot;
+            LearnedEstimate.Current = FittedModelStore.Load(dataRoot);
             forecastLog = new ForecastLog(dataRoot);
             store = new SettingsStore(dataRoot); ratesPath = Path.Combine(dataRoot, "request-limits.json");
             string startupError = null;
@@ -63,9 +117,11 @@ namespace N8
             menu.Items.Add("Refresh when allowed", null, async delegate { await TickAsync(); });
             menu.Items.Add("Forecast accuracy…", null, delegate
             {
-                MessageBox.Show(forecastLog.Summarize(DateTimeOffset.UtcNow, 7).Report(Config.Mmol) + Environment.NewLine + "Log: " + forecastLog.FilePath,
+                MessageBox.Show(forecastLog.Summarize(DateTimeOffset.UtcNow, 7).Report(Config.Mmol) + Environment.NewLine + EstimateSummary() + Environment.NewLine + Environment.NewLine + "Log: " + forecastLog.FilePath,
                     "N8 · Forecast accuracy", MessageBoxButtons.OK, MessageBoxIcon.Information);
             });
+            fitMenu = new ToolStripMenuItem("Fit estimate to my data…", null, async delegate { await FitAsync(); }); menu.Items.Add(fitMenu);
+            unfitMenu = new ToolStripMenuItem("Stop using fitted estimate", null, delegate { StopFitted(); }); menu.Items.Add(unfitMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
             tray = new NotifyIcon { Icon = TrayIcon, Text = "N8 Glucose Overlay", ContextMenuStrip = menu, Visible = true };
@@ -139,7 +195,7 @@ namespace N8
                     Overlay.State.Insulin = new InsulinStatus { Iob = 1.35, Fetched = now };
                     Overlay.State.PumpData = now.AddMinutes(-23);
                 }
-                Overlay.State.Demo = true; Overlay.State.Status = "SIMULATED · no connection to Gluroo"; Overlay.State.Error = false;
+                Overlay.State.Demo = true; Overlay.State.Status = "SIMULATED · no connection to Nightscout"; Overlay.State.Error = false;
             }
             else if (header == null) { Overlay.State.Status = "Open tray Settings to connect"; }
             else if (policy.Unauthorized) { Overlay.State.Status = "Authentication failed · update credentials"; Overlay.State.Error = true; }
@@ -152,10 +208,10 @@ namespace N8
                 {
                     // Persist the interval before sending, including across restart.
                     SaveRates();
-                    Overlay.State.Status = "Connecting to Gluroo…";
+                    Overlay.State.Status = "Connecting to " + Source + "…";
                     var reading = await client.FetchAsync(Config.Server, header, request.Token);
                     if (exiting || generation != currentGeneration) return;
-                    policy.Success(); Overlay.State.Accept(reading);
+                    policy.Success(); Overlay.State.Accept(reading, Source);
                     if (reading != null && ReferenceEquals(Overlay.State.Reading, reading)) forecastLog.Record(reading);
                     policy.Schedule(DateTimeOffset.UtcNow, Overlay.State.Reading == null ? (DateTimeOffset?)null : Overlay.State.Reading.Time, Config.PollSeconds);
                     await RefreshIobAsync(currentGeneration);
@@ -170,8 +226,8 @@ namespace N8
                     {
                         string message = ex.StatusCode == 401 || ex.StatusCode == 403 ? "Authentication failed · update credentials" :
                             ex.StatusCode == 429 ? "Daily API limit · paused until 00:00 UTC" :
-                            ex.StatusCode >= 300 && ex.StatusCode < 400 ? "Redirect blocked · check Gluroo URL" :
-                            ex.StatusCode == 404 ? "Endpoint unavailable · check Gluroo URL" : "Gluroo unavailable · retry scheduled";
+                            ex.StatusCode >= 300 && ex.StatusCode < 400 ? "Redirect blocked · check the site URL" :
+                            ex.StatusCode == 404 ? "Endpoint unavailable · check the site URL" : Source + " unavailable · retry scheduled";
                         Failure(ex.StatusCode, message);
                     }
                 }
@@ -199,6 +255,7 @@ namespace N8
                 tray.Text = tip.Substring(0, Math.Min(63, tip.Length));
             }
         }
+        private string Source { get { return Credentials.SourceName(Config.Server); } }
         private void Failure(int status, string message)
         {
             policy.Fail(status, DateTimeOffset.UtcNow); Overlay.State.Error = true; Overlay.State.Status = message;
@@ -240,6 +297,8 @@ namespace N8
         private void UpdateMenus()
         {
             lockMenu.Checked = Config.Locked;
+            fitMenu.Enabled = !fitting; fitMenu.Text = fitting ? "Fitting estimate…" : LearnedEstimate.Current == null ? "Fit estimate to my data…" : "Refit estimate to my data…";
+            unfitMenu.Enabled = !fitting && LearnedEstimate.Current != null;
             lockMenu.Text = Config.Locked ? "Click-through locked    Ctrl+Alt+G" : "Move mode    Ctrl+Alt+G";
             visibility.Text = Overlay.Visible ? "Hide overlay    Ctrl+Alt+H" : "Show overlay    Ctrl+Alt+H";
         }

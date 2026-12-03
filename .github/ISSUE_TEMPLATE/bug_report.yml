@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Never paste your Gluroo URL, API token, Tandem login, or screenshots that show them.** Replace them with `your-id` / `REDACTED`.
+        **Never paste your site URL, API secret, access token, Tandem login, or screenshots that show them.** Replace them with `your-id` / `REDACTED`.
         N8 is a secondary display only. For anything urgent about glucose or insulin, use the CGM, pump, or meter.
   - type: input
     id: version

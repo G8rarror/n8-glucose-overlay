@@ -45,8 +45,10 @@ namespace N8
             public double LowEdgeZ = 0;
             /// <summary>Width of the shown range in standard deviations (1.8 gave 80% coverage in the 7-day backtest; 1.28 would if the model were perfectly calibrated).</summary>
             public double RangeZ = 1.8;
-            /// <summary>Show the estimate fitted to her history (LearnedEstimate) instead of the damped trend's; notices are unaffected.</summary>
+            /// <summary>Show the fitted estimate (Model, or else LearnedEstimate.Current once someone has fitted one) instead of the damped trend's; notices are unaffected.</summary>
             public bool Learned = true;
+            /// <summary>A specific fitted model to use instead of LearnedEstimate.Current (backtest and self-test).</summary>
+            public FittedModel Model;
             public Options Copy() { return (Options)MemberwiseClone(); }
         }
         public static readonly Options Default = new Options();
@@ -95,7 +97,8 @@ namespace N8
             Project(g, v, pgg, pgv, pvv, Reading.ForecastMinutes, scale, o, out mean, out sd);
             newest.Forecast = mean; newest.ForecastLow = mean - o.RangeZ * sd; newest.ForecastHigh = mean + o.RangeZ * sd;
             // The fitted estimate leans toward 120, partly because lows get treated; when the damped trend projects a low, show the damped trend so the number never reads calmer than the low notice.
-            if (o.Learned && mean >= LowThreshold) { double mid, low, high; LearnedEstimate.Estimate(window, v, scale, out mid, out low, out high); newest.Forecast = mid; newest.ForecastLow = low; newest.ForecastHigh = high; }
+            var fitted = o.Learned ? (o.Model ?? LearnedEstimate.Current) : null;
+            if (fitted != null && mean >= LowThreshold) { double mid, low, high; LearnedEstimate.Estimate(fitted, window, v, scale, out mid, out low, out high); newest.Forecast = mid; newest.ForecastLow = low; newest.ForecastHigh = high; }
             if (!o.OriginalLowRule)
                 newest.LowNow = (newest.Mgdl <= LowThreshold && v <= 0) || (newest.Mgdl <= CheckBelow && v <= o.LowWarnRate);
             for (int h = 1; h <= ThresholdHorizon; h++)
@@ -242,8 +245,8 @@ namespace N8
                 b.AppendLine("Last " + Days + " days: " + Checked + " estimates checked against the reading " + Reading.ForecastMinutes + " minutes later.");
                 if (Compared < 20) { b.AppendLine(); b.AppendLine("Not enough data yet. Leave the overlay running; a day of readings gives a first look, a week a fair one."); return b.ToString(); }
                 b.AppendLine();
-                b.AppendLine("Average miss, damped trend (shown):   " + u(DampedError));
-                b.AppendLine("Average miss, straight line (old):    " + u(LinearError));
+                b.AppendLine("Average miss, shown estimate:        " + u(DampedError));
+                b.AppendLine("Average miss, straight line (old):   " + u(LinearError));
                 if (Ranged > 0) b.AppendLine("Actual reading inside shown range:    " + (100 * InRange / Ranged) + "%   (aim: about 80%)");
                 b.AppendLine();
                 b.AppendLine("Compared over " + Compared + " estimates where both models had a value.");

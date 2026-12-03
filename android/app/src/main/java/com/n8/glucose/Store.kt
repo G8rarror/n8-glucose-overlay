@@ -57,6 +57,10 @@ object Store {
     }
     fun saveUnits(c: Context, mmol: Boolean) = prefs(c).edit().putBoolean("mmol", mmol).apply()
 
+    /** The saved fit (numbers only, no readings), or null to show the damped trend. */
+    fun fitted(c: Context): FittedModel? = FittedModel.fromJson(prefs(c).getString("fitted", null))
+    fun saveFitted(c: Context, m: FittedModel?) = prefs(c).edit().apply { if (m == null) remove("fitted") else putString("fitted", m.toJson()) }.apply()
+
     fun loadPolicy(c: Context) = prefs(c).let { PollPolicy(it.getLong("next", 0), it.getLong("lastAttempt", 0), it.getInt("failures", 0), it.getBoolean("unauthorized", false)) }
     fun savePolicy(c: Context, p: PollPolicy) = prefs(c).edit().putLong("next", p.next).putLong("lastAttempt", p.lastAttempt)
         .putInt("failures", p.failures).putBoolean("unauthorized", p.unauthorized).apply()

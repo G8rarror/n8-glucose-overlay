@@ -8,7 +8,7 @@ using System.Web.Script.Serialization;
 
 namespace N8
 {
-    /// <summary>Insulin on board as Gluroo reports it (devicestatus "glurooIob"), plus when we fetched it.</summary>
+    /// <summary>Insulin on board as the site reports it (Gluroo, Loop, AndroidAPS, Trio or OpenAPS devicestatus), plus when we fetched it.</summary>
     public sealed class InsulinStatus
     {
         public double Iob;
@@ -26,14 +26,32 @@ namespace N8
             foreach (var item in records)
             {
                 var record = item as Dictionary<string, object>;
-                if (record == null || !record.ContainsKey("glurooIob") || record["glurooIob"] == null) continue;
+                if (record == null) continue;
+                // Gluroo: "glurooIob". Loop: loop.iob.iob. AndroidAPS, Trio and OpenAPS: openaps.iob.iob (an object, or a list whose first entry is now).
+                object value = record.ContainsKey("glurooIob") ? record["glurooIob"] : null;
+                if (value == null) value = Dig(record, "loop", "iob", "iob");
+                if (value == null) value = Dig(record, "openaps", "iob", "iob");
+                if (value == null) continue;
                 double iob;
-                if (!double.TryParse(Convert.ToString(record["glurooIob"], CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out iob) ||
+                if (!double.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out iob) ||
                     double.IsNaN(iob) || iob < -10 || iob > 100)
                     throw new FormatException("Implausible IOB.");
                 return new InsulinStatus { Iob = iob, Fetched = now };
             }
             return null;
+        }
+        private static object Dig(Dictionary<string, object> record, params string[] keys)
+        {
+            object at = record;
+            foreach (var key in keys)
+            {
+                var list = at as object[];
+                if (list != null) at = list.Length > 0 ? list[0] : null;
+                var map = at as Dictionary<string, object>;
+                if (map == null || !map.ContainsKey(key)) return null;
+                at = map[key];
+            }
+            return at is Dictionary<string, object> || at is object[] ? null : at;
         }
         public bool IsShowable(DateTimeOffset now) { return now - Fetched < TimeSpan.FromMinutes(MaxShowMinutes); }
         public string IobText()

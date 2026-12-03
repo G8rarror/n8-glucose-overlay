@@ -1,34 +1,37 @@
 # N8 Glucose Overlay
 
-A small native Windows 11 application displaying Gluroo Global Connect glucose readings over your desktop and borderless-windowed games. It includes a transparent, always-on-top, click-through overlay, tray controls, trend arrows, change per 5 minutes, a 20-minute estimate, insulin on board (IOB), local measurement timestamps, continuously updated reading age, and visible stale/offline states.
+A small native Windows 11 application displaying glucose readings from [Gluroo](https://gluroo.com) or any [Nightscout](https://nightscout.github.io) site over your desktop and borderless-windowed games. It includes a transparent, always-on-top, click-through overlay, tray controls, trend arrows, change per 5 minutes, a 20-minute estimate that can be fitted to the person's own readings, insulin on board (IOB), local measurement timestamps, continuously updated reading age, and visible stale/offline states.
 
 [Download the latest Windows release](https://github.com/G8rarror/n8-glucose-overlay/releases/latest)
 
 ![N8 Glucose Overlay displaying simulated data](docs/overlay-demo.png)
 
-> **Secondary display only.** N8 shows data that may be minutes (glucose) or about an hour (pump data) old. It has no alarms and gives no treatment advice. Use the CGM, pump, or meter for every medical decision. N8 is an independent project, not affiliated with Gluroo, Dexcom, or Tandem.
+> **Secondary display only.** N8 shows data that may be minutes (glucose) or about an hour (pump data) old. It has no alarms and gives no treatment advice. Use the CGM, pump, or meter for every medical decision. N8 is an independent project, not affiliated with Gluroo, Nightscout, Dexcom, or Tandem.
 
 ## What you need
 
 - A Windows 11 PC (Windows 10 with .NET Framework 4.8 should also work but is untested). Nothing else to install.
-- A [Gluroo](https://gluroo.com) account receiving CGM readings (for example from a Dexcom G7), with **Gluroo Global Connect / Nightscout** access turned on.
-- Optional, for the IOB row: pump data reaching Gluroo. See [docs/PUMP_DATA.md](docs/PUMP_DATA.md).
+- One of these, receiving CGM readings (for example from a Dexcom G7):
+  - a [Gluroo](https://gluroo.com) account with **Gluroo Global Connect / Nightscout** access turned on, or
+  - a [Nightscout](https://nightscout.github.io) site (self-run or hosted) on HTTPS. A **read-only access token** is the safest credential to give N8: in Nightscout, open **Admin Tools**, add a subject with the **readable** role, and copy its token.
+- Optional, for the IOB row: pump or loop data on the site. Gluroo, Loop, AndroidAPS, Trio and OpenAPS insulin on board are all read. For Tandem pumps see [docs/PUMP_DATA.md](docs/PUMP_DATA.md).
 
 ## Quick start
 
 1. Download the **N8-Glucose-Overlay** ZIP from [Releases](https://github.com/G8rarror/n8-glucose-overlay/releases/latest) and extract it (right-click → **Extract All**).
 2. Double-click **N8GlucoseOverlay.exe**. If Windows shows **"Windows protected your PC"**, click **More info → Run anyway** (see [Windows warning](#windows-warning)).
-3. In Gluroo on your phone, find your Nightscout URL and **API Secret Token** (details below).
-4. Paste both into N8's Settings window and click **Save & connect**.
+3. Find your site URL and credential: in Gluroo, the Nightscout URL and **API Secret Token**; on a Nightscout site, its address and a read-only access token (details below).
+4. Paste both into N8's Settings window, pick the matching credential format, and click **Save & connect**.
 5. Drag the overlay where you want it (`Ctrl+Alt+G` toggles move mode), then lock it. Run **Install.cmd** if you want a Start menu entry.
+6. Optional: after two weeks or more of readings, choose **Fit estimate to my data…** in the tray menu (see [Reading states](#reading-states)).
 
 ## Run
 
 1. Extract the **N8-Glucose-Overlay** ZIP to a folder you can write to.
 2. Double-click **N8GlucoseOverlay.exe**. No administrator rights are needed.
-3. In Gluroo, open **Connections → DIY / Nightscout (Loop)** and generate or copy your Nightscout URL and credential. Some versions place this under Settings → Gluroo Global Connect Nightscout.
-4. Paste the exact base URL, such as `https://your-id.ns.gluroo.com`, into Settings. Paste the **API Secret Token** with the plain format selected, or choose **API Secret Header (SHA-1)** and paste its 40-character value.
-5. Select **Save & connect**. The first request starts within a second when permitted by the request cooldown. If Gluroo has readings, the overlay displays the latest one. If it is empty, confirm readings are reaching Gluroo on your phone.
+3. **Gluroo:** open **Connections → DIY / Nightscout (Loop)** and generate or copy your Nightscout URL and credential. Some versions place this under Settings → Gluroo Global Connect Nightscout. **Nightscout:** use your site's address and an access token from **Admin Tools** (readable role), or the site's `API_SECRET`.
+4. Paste the base URL, such as `https://your-id.ns.gluroo.com` or `https://yoursite.example.com`, into Settings. A different port or a path prefix (`https://example.com:8443/cgm`) works; plain `http://`, API paths and `?token=` in the address are refused. Then pick the credential format: **API secret (plain)**, **API secret header (40-character SHA-1)**, or **Read-only access token (Nightscout)**. For an address that is not Gluroo's, N8 asks you to confirm the site before it sends the credential.
+5. Select **Save & connect**. The first request starts within a second when permitted by the request cooldown. If the site has readings, the overlay displays the latest one. If it is empty, confirm readings are reaching the site.
 
 The Windows 11 built-in .NET Framework 4.8/4.8.1 is used. No SDK, Node, Python, WebView, account registration, or separate hosting is required to run the release.
 
@@ -80,18 +83,19 @@ Look under the tray's hidden-icons chevron if you do not see N8. Settings includ
 - **WAITING** means no reading is available. Unknown trends display `?`, rather than assuming a flat trend.
 - Failed requests and empty results keep the last reading and its original timestamp. Older results cannot replace a newer reading. Future timestamps more than two minutes ahead are rejected; smaller discrepancies say **Clock ahead**.
 - **Delta** (for example `+6 / 5m`) is the change since the previous CGM reading, normalized to five minutes. It is hidden when there is no previous reading within ten minutes.
-- **est. ~178 (150–205) in 20m** is a 20-minute estimate (the middle number) with a range the later reading fell inside about 80% of the time. The shown estimate is fitted to 30 days of the user's own readings (`src/Learned.cs`), from the filtered rate, the last step, the curve of the last 30 minutes and the current level. Scored on weeks it was not fitted on, it missed by 16.6 mg/dL on average, against 18.4 for the damped trend alone and 18.8 for assuming no change, and it did better in all four weeks. It deliberately has no "lows bounce back" term, because that bounce is someone treating the low. Whenever the damped trend projects a low, the damped trend's estimate is shown instead, so the number never reads calmer than the low notice. The fitted values are specific to one person and should be refitted about monthly; for anyone else, set `TrendModel.Options.Learned = false` to use the damped trend. Underneath, a small Kalman filter tracks the level and rate of change through the last 30 minutes, and its projection lets the rate fade. Uneven readings widen the range, up to a cap. It only knows past CGM values, not insulin, food, or exercise, so it cannot anticipate a turn. It is hidden when there are fewer than three contiguous readings, a gap over 7.5 minutes, or a stale reading; when readings are chaotic it shows `est. — noisy readings` instead. Values outside the CGM range display as `<40` / `>400`.
-- **Heading below 70 in ~15m · estimate** replaces the status line, in amber, when the damped-trend estimate reaches 70 mg/dL within 30 minutes while falling. **Low possible now · check finger stick** appears when the CGM is at or below 85 and falling, or at or below 70 and not rising, because in a fast fall the CGM can read well above the real level. **Above 250 likely in ~Xm** when the estimate reaches 250. In a 30-day backtest the low notice came 5 minutes or more before 21 of 22 lows, and none were missed. It averaged 3 notices a day, about 1.2 of them false alarms. The notices use the damped trend rather than the fitted estimate because it warns earlier. These are estimates, not alerts; Dexcom, Gluroo and pump alarms remain the safety net.
-- `--backtest entries.json` replays saved CGM entries through the model and its variants offline and writes `backtest.txt` next to the file.
+- **est. ~178 (150–205) in 20m** is a 20-minute estimate (the middle number) with a range the later reading should fall inside about 80% of the time. Out of the box it comes from the **damped trend**: a small Kalman filter tracks the level and rate of change through the last 30 minutes, and its projection lets the rate fade. Uneven readings widen the range, up to a cap. It only knows past CGM values, not insulin, food, or exercise, so it cannot anticipate a turn. It is hidden when there are fewer than three contiguous readings, a gap over 7.5 minutes, or a stale reading; when readings are chaotic it shows `est. — noisy readings` instead. Values outside the CGM range display as `<40` / `>400`.
+- **Fit estimate to my data…** (tray menu) fits the estimate to the person's own last 30 days. It downloads the history in one read-only request, fits on the PC (nothing is uploaded, and the readings are not kept), and tests itself honestly first: the 30 days are split into four weeks, and each week is scored by a version fitted on the other three. It is only offered when it beats the damped trend overall and in at least three of the four weeks, and passes sanity checks; the dialog shows the scores so you can decide. On the developer's data it missed by 16.6 mg/dL on average, against 18.4 for the damped trend and 18.8 for assuming no change. It uses the filtered rate, the last step, the curve of the last 30 minutes and the current level, and deliberately has no "lows bounce back" term, because that bounce is someone treating the low. Whenever the damped trend projects a low, the damped trend's estimate is shown instead, so the number never reads calmer than the low notice. Only the fitted numbers are saved, in `%LOCALAPPDATA%\N8GlucoseOverlay\fitted-model.json`. Refit about monthly (**Forecast accuracy…** reminds you after 45 days); **Stop using fitted estimate** goes back to the damped trend. It needs at least 14 days of mostly unbroken readings.
+- **Heading below 70 in ~15m · estimate** replaces the status line, in amber, when the damped-trend estimate reaches 70 mg/dL within 30 minutes while falling. **Low possible now · check finger stick** appears when the CGM is at or below 85 and falling, or at or below 70 and not rising, because in a fast fall the CGM can read well above the real level. **Above 250 likely in ~Xm** when the estimate reaches 250. In a 30-day backtest on the developer's data the low notice came 5 minutes or more before 21 of 22 lows, and none were missed. It averaged 3 notices a day, about 1.2 of them false alarms. The notices always use the damped trend, fitted or not, because it warns earlier. These are estimates, not alerts; CGM, app and pump alarms remain the safety net.
+- `--backtest entries.json` replays saved CGM entries through the model and its variants offline and writes `backtest.txt` next to the file. `--fit entries.json` runs the same fit as the tray item, offline, and writes `fit-report.txt`.
 - **Forecast accuracy…** in the tray menu shows how far the estimates have been off over the last 7 days, compared with the older straight-line projection, and how often the actual reading fell inside the range. Each new reading and the estimates made with it are appended to `%LOCALAPPDATA%\N8GlucoseOverlay\forecast-log.csv` (kept for 30 days, never uploaded).
 
 Polls follow the CGM's 5-minute cycle: the next request is sent about 5 minutes 15 seconds after the newest reading, so a new reading usually appears within a minute. If it is late, the app retries every two minutes (or your polling setting, if longer); with no data or signal loss it checks every 5 minutes. About 300-400 glucose requests per day. Repeated network failures back off to fifteen minutes. Incorrect credentials suspend polling until you enter a changed credential or URL. For 401/403, verify the URL and credential pair or regenerate the connection in Gluroo. HTTP 429 suspends requests until 00:00 UTC the following day; the budget is shared with your other GGC clients. Closing settings, refreshing, and restarting do not bypass the saved cooldown. See [API_COMPATIBILITY.md](API_COMPATIBILITY.md) for the verified contract and testing boundary.
 
 ## Privacy and scope
 
-The app sends a read-only HTTPS request directly to your Gluroo account origin. It stores only the SHA-1 API header, encrypted with Windows DPAPI for the current user, in `%LOCALAPPDATA%\N8GlucoseOverlay\settings.json`. The plain token is not saved. The header itself is a usable credential, so treat it as a password. DPAPI protects stored credentials from other Windows users, not from malicious programs running as you. The URL and appearance preferences are stored normally; request timestamps are in `request-limits.json`. Readings remain in memory and are cleared on exit. No telemetry, glucose history, or request/response logs are created.
+The app sends read-only HTTPS requests directly to your Gluroo or Nightscout site. It stores only the SHA-1 API header or the access token, encrypted with Windows DPAPI for the current user, in `%LOCALAPPDATA%\N8GlucoseOverlay\settings.json`. A plain API secret is not saved. An access token is sent in the `Authorization: Bearer` header, never in the URL, so it does not end up in server logs. The stored credential is usable as it is, so treat it as a password; a read-only access token limits the damage if it leaks. DPAPI protects stored credentials from other Windows users, not from malicious programs running as you. Redirects are never followed. The URL and appearance preferences are stored normally; request timestamps are in `request-limits.json`. The forecast log keeps readings and estimates locally for 30 days for the accuracy check. No telemetry and no request/response logs are created.
 
-Use this as a **secondary display only**. It provides no alarms, treatment recommendations, or device control. Use your CGM, pump, or meter directly for medical decisions. GGC is an experimental service and may change or stop responding. N8 is an independent application and is not affiliated with Gluroo.
+Use this as a **secondary display only**. It provides no alarms, treatment recommendations, or device control. Use your CGM, pump, or meter directly for medical decisions. Gluroo's GGC is an experimental service and may change or stop responding. N8 is an independent application and is not affiliated with Gluroo or Nightscout.
 
 This is a desktop composited overlay. Exclusive-fullscreen games, secure desktop/UAC prompts, and games that restrict overlays can cover it. Use borderless-windowed mode. It does not inject into games or interact with anti-cheat systems. Specific game compatibility and mixed-DPI hardware have not been manually tested.
 
@@ -107,19 +111,21 @@ It uses your saved connection, sends one GET request to Gluroo's documented trea
 
 ## Insulin on board
 
-The IOB row shows Gluroo's own insulin-on-board figure (`glurooIob` from `GET /api/v1/devicestatus.json?count=1`), fetched with a glucose poll at most every 10 minutes and hidden once 25 minutes old. It needs pump data in Gluroo; [docs/PUMP_DATA.md](docs/PUMP_DATA.md) explains how to get Tandem pump data there, either with Gluroo's built-in Tandem connection or with [tconnectsync](https://github.com/jwoglom/tconnectsync) and the helper scripts in [`tools/tconnectsync`](tools/tconnectsync). It is only as current as the pump data in Gluroo: Tandem's phone app uploads about hourly, so recent boluses may be missing. `pump data Xm old` shows that age, in amber after 75 minutes. On the PC running tconnectsync it is read locally from `%LOCALAPPDATA%\tconnectsync\sync.log`. On other PCs it is estimated from the newest pump basal or bolus in `GET /api/v1/treatments.json?count=5` and marked `~`; it can read older than the truth, never newer. The pump screen is the authoritative IOB.
+The IOB row shows the site's own insulin-on-board figure from `GET /api/v1/devicestatus.json?count=1`: Gluroo's `glurooIob`, Loop's `loop.iob.iob`, or AndroidAPS/Trio/OpenAPS `openaps.iob.iob`. It is fetched with a glucose poll at most every 10 minutes and hidden once 25 minutes old. With Gluroo it needs pump data in Gluroo; [docs/PUMP_DATA.md](docs/PUMP_DATA.md) explains how to get Tandem pump data there, either with Gluroo's built-in Tandem connection or with [tconnectsync](https://github.com/jwoglom/tconnectsync) and the helper scripts in [`tools/tconnectsync`](tools/tconnectsync). It is only as current as the pump data on the site: Tandem's phone app uploads about hourly, so recent boluses may be missing. `pump data Xm old` shows that age, in amber after 75 minutes. On the PC running tconnectsync it is read locally from `%LOCALAPPDATA%\tconnectsync\sync.log`. On other PCs it is estimated from the newest pump basal or bolus in `GET /api/v1/treatments.json?count=5` and marked `~`; it can read older than the truth, never newer. The pump screen is the authoritative IOB.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
 | No overlay visible | Look for the N8 icon under the tray's hidden-icons chevron. Use tray → **Move to primary display**, or `Ctrl+Alt+H` in case it is hidden. |
-| **WAITING**, or "check Gluroo URL" | Confirm readings appear in the Gluroo app. Check the URL is the base address only (`https://your-id.ns.gluroo.com`), with no path or token. |
-| "Authentication failed · update credentials" | The URL and token must come from the same Gluroo connection. Paste the plain **API Secret Token** with the plain format selected, or the 40-character hex value with **SHA-1** selected. |
-| **STALE** | Gluroo has no new reading. Check the phone running the CGM app has signal and is uploading. |
-| **OFFLINE** | The PC cannot reach Gluroo. It retries automatically, backing off up to 15 minutes. |
+| **WAITING**, or "check the site URL" | Confirm readings appear in the Gluroo app or on the Nightscout site. Check the URL is the base address only (`https://your-id.ns.gluroo.com` or `https://yoursite.example.com`), with no API path or token. |
+| "Authentication failed · update credentials" | The URL and credential must belong together, and the format must match: a plain API secret with **API secret (plain)**, the 40-character hex value with **SHA-1**, or a Nightscout access token with **Read-only access token**. A Nightscout token needs at least the **readable** role. |
+| **STALE** | The site has no new reading. Check the phone running the CGM app has signal and is uploading. |
+| **OFFLINE** | The PC cannot reach the site. It retries automatically, backing off up to 15 minutes. |
 | "Daily API limit · paused until 00:00 UTC" | Gluroo's daily request limit (shared by every app using your Gluroo account) was reached. Fewer PCs or a longer polling interval helps. |
-| IOB row missing | Gluroo has no IOB yet (no pump data), or IOB has not refreshed in 25 minutes. See [docs/PUMP_DATA.md](docs/PUMP_DATA.md). |
+| "Not enough history" when fitting | The fit needs 14 days or more of mostly unbroken readings. Try again later. |
+| "Did not beat the damped trend" when fitting | The fit was not reliably better on this person's data, so nothing changes. That is a valid result; try again after another few weeks. |
+| IOB row missing | The site has no IOB yet (no pump or loop data), or IOB has not refreshed in 25 minutes. See [docs/PUMP_DATA.md](docs/PUMP_DATA.md). |
 | IOB shows 0.00 after a bolus | Pump uploads are about hourly; wait for the next one. If it stays 0, set **Rapid Acting** insulin in Gluroo's insulin settings. |
 | "pump data age unknown" or amber age | No pump record found, or none in 75 minutes. Check the phone's Tandem app is running, and run `upload-gaps.ps1` if you use tconnectsync. |
 | Hidden behind a game | Switch the game to borderless-windowed. Exclusive fullscreen covers every overlay. |
@@ -133,7 +139,7 @@ For Android there is a companion home-screen widget, **N8 Glucose for Android**,
 
 ## Contributing and feedback
 
-Bug reports and ideas are welcome through [Issues](https://github.com/G8rarror/n8-glucose-overlay/issues). Please never post your Gluroo URL, token, Tandem login, or screenshots showing them. Pull requests should keep the app read-only and pass `package.cmd`. Licensed under the [MIT License](LICENSE).
+Bug reports and ideas are welcome through [Issues](https://github.com/G8rarror/n8-glucose-overlay/issues). Please never post your site URL, API secret, access token, Tandem login, or screenshots showing them. Pull requests should keep the app read-only and pass `package.cmd`. Licensed under the [MIT License](LICENSE).
 
 ## Uninstall
 

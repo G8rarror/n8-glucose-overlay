@@ -22,12 +22,37 @@ namespace N8
             if (file == null || !File.Exists(file)) { Console.Error.WriteLine("usage: --backtest entries.json [--output folder]"); return 2; }
             int o = Array.IndexOf(args, "--output");
             string folder = o >= 0 && o + 1 < args.Length ? args[o + 1] : Path.GetDirectoryName(Path.GetFullPath(file));
+            // "Current defaults" uses this PC's saved fit, if any, as the overlay would.
+            LearnedEstimate.Current = FittedModelStore.Load(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "N8GlucoseOverlay"));
             var readings = Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5));
             readings.Reverse(); // oldest first
             var report = Report(readings, Variants());
             File.WriteAllText(Path.Combine(folder, "backtest.txt"), report, new UTF8Encoding(false));
             Console.Write(report);
             return 0;
+        }
+
+        /// <summary>--fit entries.json [--output folder]: the in-app fit, offline, written to fit-report.txt with its numbers.</summary>
+        public static int Fit(string[] args)
+        {
+            int i = Array.IndexOf(args, "--fit");
+            string file = i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+            if (file == null || !File.Exists(file)) return 2;
+            int o = Array.IndexOf(args, "--output");
+            string folder = o >= 0 && o + 1 < args.Length ? args[o + 1] : Path.GetDirectoryName(Path.GetFullPath(file));
+            var result = ModelFitter.Fit(Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5)));
+            var b = new StringBuilder(ModelFitter.Report(result, false));
+            if (result.Model != null)
+            {
+                var m = result.Model;
+                b.AppendLine();
+                for (int k = 0; k < m.Coefficients.Length; k++) b.AppendLine(LearnedEstimate.FeatureNames[k].PadRight(24) + m.Coefficients[k].ToString("+0.0000;-0.0000", CultureInfo.InvariantCulture));
+                b.AppendLine("low10  " + string.Join(" ", m.Low10.Select(x => x.ToString("0.0", CultureInfo.InvariantCulture))));
+                b.AppendLine("high90 " + string.Join(" ", m.High90.Select(x => x.ToString("0.0", CultureInfo.InvariantCulture))));
+                b.AppendLine("weeks fitted/damped: " + string.Join("  ", Enumerable.Range(0, ModelFitter.Folds).Select(k => result.FoldFitted[k].ToString("0.0", CultureInfo.InvariantCulture) + "/" + result.FoldDamped[k].ToString("0.0", CultureInfo.InvariantCulture))));
+            }
+            File.WriteAllText(Path.Combine(folder, "fit-report.txt"), b.ToString(), new UTF8Encoding(false));
+            return result.Usable ? 0 : 1;
         }
 
         static List<Variant> Variants()
@@ -37,7 +62,8 @@ namespace N8
             return new List<Variant>
             {
                 v("Before backtest (low edge, uncapped, z 1.28)", x => { x.LowEdgeZ = TrendModel.Z80; x.MaxScale = double.MaxValue; x.RangeZ = TrendModel.Z80; x.Learned = false; }),
-                v("Damped-trend estimate (before fit)", x => x.Learned = false),
+                v("Damped-trend estimate (built in)", x => x.Learned = false),
+                v("Reference fit (developer's first 30 days)", x => x.Model = LearnedEstimate.Reference),
                 v("Current defaults", x => { }),
                 v("Defaults + 5 min lag in fast falls", x => x.LagMinutes = 5),
                 v("Defaults + look ahead 20 min", x => x.LowHorizon = 20),

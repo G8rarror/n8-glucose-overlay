@@ -2,6 +2,7 @@ package com.n8.glucose
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
@@ -12,22 +13,29 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.Executors
 
-/** Setup screen: Gluroo URL and token, units, start/stop. Built in code to keep the app dependency-free. */
+/** Setup screen: Nightscout or Gluroo URL and credential, units, start/stop, fit. Built in code to keep the app dependency-free. */
 class MainActivity : Activity() {
     private lateinit var url: EditText
     private lateinit var token: EditText
-    private lateinit var hashed: CheckBox
+    private lateinit var kind: RadioGroup
     private lateinit var mmol: CheckBox
     private lateinit var status: TextView
+    private lateinit var fitState: TextView
+    private lateinit var fitButton: Button
+    private lateinit var unfitButton: Button
     private val worker = Executors.newSingleThreadExecutor()
+    private var fitting = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,18 +45,22 @@ class MainActivity : Activity() {
             text = s; textSize = size; if (bold) setTypeface(typeface, Typeface.BOLD); setPadding(0, pad / 2, 0, pad / 4)
         }
         column.addView(text("N8 Glucose", 24f, true))
-        column.addView(text("A home-screen widget for Gluroo glucose, trend, a 20-minute estimate and insulin on board. Read-only: it never changes anything in Gluroo and never talks to the pump. It is a secondary display; rely on Dexcom, Gluroo and pump alarms.", 13f))
-        column.addView(text("Gluroo Nightscout URL", 14f, true))
-        url = EditText(this).apply { hint = "https://your-id.ns.gluroo.com"; inputType = InputType.TYPE_TEXT_VARIATION_URI; setSingleLine(); setText(Store.server(this@MainActivity) ?: "") }
+        column.addView(text("A home-screen widget for glucose from Gluroo or any Nightscout site: reading, trend, a 20-minute estimate and insulin on board. Read-only: it never changes anything on the site and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
+        column.addView(text("Nightscout or Gluroo URL", 14f, true))
+        url = EditText(this).apply { hint = "https://your-id.ns.gluroo.com or https://yoursite.example.com"; inputType = InputType.TYPE_TEXT_VARIATION_URI; setSingleLine(); setText(Store.server(this@MainActivity) ?: "") }
         column.addView(url)
-        column.addView(text("API Secret Token", 14f, true))
+        column.addView(text("Credential", 14f, true))
+        kind = RadioGroup(this).apply {
+            addView(RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "API secret (Gluroo, or a Nightscout site's API_SECRET)"; isChecked = true })
+            addView(RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "API secret header (40 characters, already hashed)" })
+            addView(RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "Read-only access token (Nightscout Admin Tools)" })
+        }
+        column.addView(kind)
         token = EditText(this).apply {
-            hint = if (Store.header(this@MainActivity) != null) "Saved · leave blank to keep" else "From Gluroo's Nightscout settings"
+            hint = if (Store.header(this@MainActivity) != null) "Saved · leave blank to keep" else "Secret or token"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; setSingleLine()
         }
         column.addView(token)
-        hashed = CheckBox(this).apply { text = "This is the 40-character API Secret Header, not the token" }
-        column.addView(hashed)
         mmol = CheckBox(this).apply { text = "Show mmol/L"; isChecked = Store.mmol(this@MainActivity) }
         column.addView(mmol)
         column.addView(Button(this).apply { text = "Save and start"; setOnClickListener { saveAndStart() } })
@@ -57,6 +69,13 @@ class MainActivity : Activity() {
         } })
         status = text("", 14f)
         column.addView(status)
+        column.addView(text("20-minute estimate", 14f, true))
+        fitState = text("", 13f)
+        column.addView(fitState)
+        fitButton = Button(this).apply { setOnClickListener { confirmFit() } }
+        column.addView(fitButton)
+        unfitButton = Button(this).apply { text = "Stop using fitted estimate"; setOnClickListener { stopFitted() } }
+        column.addView(unfitButton)
         column.addView(text("Add the widget", 14f, true))
         column.addView(text("Long-press the home screen › Widgets › N8 Glucose. Or use the button below, if your launcher supports it.", 13f))
         column.addView(Button(this).apply { text = "Add widget to home screen"; setOnClickListener { pinWidget() } })
@@ -66,8 +85,8 @@ class MainActivity : Activity() {
             try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) } catch (e: Exception) { }
         } })
         column.addView(Button(this).apply { text = "Forget connection"; setOnClickListener {
-            GlucoseService.stop(this@MainActivity); Store.clear(this@MainActivity); url.setText(""); token.setText("")
-            GlucoseWidget.updateAll(this@MainActivity, Snapshot()); status.text = "Connection removed from this phone."
+            GlucoseService.stop(this@MainActivity); Store.clear(this@MainActivity); LearnedEstimate.current = null; url.setText(""); token.setText("")
+            GlucoseWidget.updateAll(this@MainActivity, Snapshot()); status.text = "Connection and fit removed from this phone."; showFit()
         } })
         val scroll = ScrollView(this).apply { addView(column); fitsSystemWindows = true }
         setContentView(scroll)
@@ -89,25 +108,57 @@ class MainActivity : Activity() {
             r == null -> s.status
             else -> "Running · last reading " + Format.value(r.mgdl, Store.mmol(this)) + " " + Format.age(System.currentTimeMillis() - r.time) + " · " + s.status
         }
+        showFit()
+    }
+
+    private fun showFit() {
+        val m = Store.fitted(this)
+        val date = m?.fittedMillis()
+        fitState.text = if (m == null)
+            "Built-in damped trend. Fitting it to this person's own last ${ModelFitter.FIT_DAYS} days usually makes it closer; the fit is checked before you decide."
+        else "Fitted" + (if (date != null) " on " + java.text.DateFormat.getDateInstance().format(java.util.Date(date)) else "") +
+            " to ${Math.round(m.days)} days: average miss ${"%.1f".format(java.util.Locale.ROOT, m.fittedMiss)} vs ${"%.1f".format(java.util.Locale.ROOT, m.dampedMiss)} mg/dL for the damped trend." +
+            (if (date != null && System.currentTimeMillis() - date > 45 * 86_400_000L) " Over 45 days old; refit it." else "")
+        fitButton.isEnabled = !fitting
+        fitButton.text = if (fitting) "Fitting…" else if (m == null) "Fit estimate to my data" else "Refit estimate to my data"
+        unfitButton.isEnabled = !fitting && m != null
+    }
+
+    private fun credentialFromForm(): String {
+        val typed = token.text.toString()
+        if (typed.isBlank()) return Store.header(this) ?: throw IllegalArgumentException("Enter the API secret or access token.")
+        return when (kind.indexOfChild(kind.findViewById(kind.checkedRadioButtonId))) {
+            1 -> Gluroo.header(typed, true)
+            2 -> Gluroo.accessToken(typed)
+            else -> Gluroo.header(typed, false)
+        }
     }
 
     private fun saveAndStart() {
         val server: String; val header: String
         try {
             server = Gluroo.validateServer(url.text.toString())
-            val typed = token.text.toString()
-            header = if (typed.isBlank()) Store.header(this) ?: throw IllegalArgumentException("Enter the API Secret Token from Gluroo.")
-                     else Gluroo.header(typed, hashed.isChecked)
+            if (token.text.isBlank() && server != Store.server(this)) throw IllegalArgumentException("Enter the credential for this URL.")
+            header = credentialFromForm()
         } catch (e: IllegalArgumentException) { status.text = e.message; return }
+        if (!Gluroo.isGluroo(server) && server != Store.server(this)) {
+            AlertDialog.Builder(this).setTitle("Confirm Nightscout site")
+                .setMessage("N8 will send your credential to $server.\n\nOnly continue if this is your own Nightscout site.")
+                .setPositiveButton("Continue") { _, _ -> check(server, header) }.setNegativeButton("Cancel", null).show()
+        } else check(server, header)
+    }
+
+    private fun check(server: String, header: String) {
         val useMmol = mmol.isChecked
-        status.text = "Checking with Gluroo…"
+        val source = Gluroo.sourceName(server)
+        status.text = "Checking with $source…"
         worker.execute {
-            // One test read, so a wrong URL or token shows up here rather than silently in the widget.
+            // One test read, so a wrong URL or credential shows up here rather than silently in the widget.
             val result = try {
                 Gluroo.entries(server, header, System.currentTimeMillis()); null
             } catch (e: ApiException) {
-                when (e.status) { 401, 403 -> "Gluroo rejected the token. Check the API Secret Token."; 429 -> "Gluroo's daily request limit is used up; try after 00:00 UTC."; else -> "Gluroo answered HTTP ${e.status}. Check the URL." }
-            } catch (e: Exception) { "Could not reach Gluroo. Check the URL and the phone's connection." }
+                when (e.status) { 401, 403 -> "$source rejected the credential. Check it and its type."; 429 -> "$source's daily request limit is used up; try after 00:00 UTC."; else -> "$source answered HTTP ${e.status}. Check the URL." }
+            } catch (e: Exception) { "Could not reach $source. Check the URL and the phone's connection." }
             runOnUiThread {
                 if (result != null) { status.text = result; return@runOnUiThread }
                 Store.saveConnection(this, server, header, useMmol)
@@ -117,6 +168,51 @@ class MainActivity : Activity() {
                 status.text = "Connected. The widget and notification update every few minutes while the screen is on."
             }
         }
+    }
+
+    private fun confirmFit() {
+        val server = Store.server(this); val header = Store.header(this)
+        if (server == null || header == null) { fitState.text = "Connect first, then fit."; return }
+        AlertDialog.Builder(this).setTitle("Fit estimate")
+            .setMessage("N8 will download the last ${ModelFitter.FIT_DAYS} days of CGM readings from ${Gluroo.sourceName(server)} (one request, a few MB; use Wi-Fi if data is limited), fit the 20-minute estimate on this phone, and show how it scores on weeks it was not fitted on before you decide.\n\nNothing is uploaded and the readings are not kept. Low and high notices are not affected.")
+            .setPositiveButton("Continue") { _, _ -> fit(server, header) }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun fit(server: String, header: String) {
+        fitting = true; showFit()
+        val useMmol = Store.mmol(this)
+        worker.execute {
+            var model: FittedModel? = null
+            val message = try {
+                val now = System.currentTimeMillis()
+                val json = Gluroo.history(server, header, now - ModelFitter.FIT_DAYS * 86_400_000L, now)
+                val result = ModelFitter.fit(Reading.parseAll(json, now))
+                if (result.usable) model = result.model
+                ModelFitter.report(result, useMmol) + if (result.usable) "" else "\n\nThe shown estimate is unchanged."
+            } catch (e: ApiException) {
+                when (e.status) { 401, 403 -> "The site refused the history request (HTTP ${e.status}). Check the credential."; 429 -> "The site's daily request limit is used up. Try again after 00:00 UTC."; else -> "The site answered HTTP ${e.status}. Try again later." }
+            } catch (e: OutOfMemoryError) { "Not enough memory on this phone to fit 30 days." }
+            catch (e: Exception) { "Could not download or fit the history. Check the connection and try again later." }
+            runOnUiThread {
+                fitting = false; showFit()
+                if (isFinishing) return@runOnUiThread
+                val dialog = AlertDialog.Builder(this).setTitle("Fit estimate").setMessage(message)
+                val ready = model
+                if (ready != null) dialog.setPositiveButton("Use it") { _, _ ->
+                    Store.saveFitted(this, ready); LearnedEstimate.current = ready; showFit()
+                    fitState.text = fitState.text.toString() + " Shows from the next reading. Refit about once a month."
+                }.setNegativeButton("Not now", null)
+                else dialog.setPositiveButton("OK", null)
+                dialog.show()
+            }
+        }
+    }
+
+    private fun stopFitted() {
+        AlertDialog.Builder(this).setTitle("Stop using fitted estimate")
+            .setMessage("Go back to the built-in damped-trend estimate? The saved fit is deleted; you can fit again at any time.")
+            .setPositiveButton("Stop using it") { _, _ -> Store.saveFitted(this, null); LearnedEstimate.current = null; showFit() }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun pinWidget() {

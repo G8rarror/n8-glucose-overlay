@@ -7,10 +7,10 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("N8 Glucose Overlay")]
-[assembly: AssemblyDescription("A secondary Gluroo glucose display for Windows")]
+[assembly: AssemblyDescription("A secondary Nightscout and Gluroo glucose display for Windows")]
 [assembly: AssemblyCompany("N8")]
 [assembly: AssemblyProduct("N8 Glucose Overlay")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace N8
 {
@@ -28,6 +28,7 @@ namespace N8
             if (args.Contains("--smoke-test")) return Verification.Smoke(args);
             if (args.Contains("--treatments-check")) return TreatmentsCheck.Run(args);
             if (args.Contains("--backtest")) return Backtest.Run(args);
+            if (args.Contains("--fit")) return Backtest.Fit(args);
             bool created;
             using (var mutex = new Mutex(true, MutexName(), out created))
             {
