@@ -257,6 +257,15 @@ namespace N8
                     Check(image.GetPixel(0, 0).A == 0 && image.GetPixel(170, 115).A > 0, "Per-pixel transparent corners and translucent panel");
                 using (var image = OverlayWindow.Draw(new Settings { PanelOpacity = 0 }, new DisplayState(), now, 1))
                     Check(image.GetPixel(170, 115).A == 0, "Zero-opacity panel creates text-only overlay");
+                using (var image = OverlayWindow.Draw(new Settings { PanelOpacity = 0, Locked = false }, new DisplayState(), now, 1))
+                    Check(image.GetPixel(328, 184).A > 0 && image.GetPixel(170, 115).A == 0, "Move mode shows a clickable resize grip even at zero opacity");
+                using (var image = OverlayWindow.Draw(new Settings { PanelOpacity = 0 }, new DisplayState(), now, 1))
+                    Check(image.GetPixel(328, 184).A == 0, "Locked overlay has no resize grip");
+                using (var image = OverlayWindow.Draw(new Settings(), new DisplayState { Reading = reading }, now, 1.5f))
+                    Check(image.Width == 510 && image.HorizontalResolution == 96, "150% display scaling: text drawn at 96 DPI so fonts are not scaled twice");
+                Check(OverlayWindow.ResizePercent(100, 340, 194, 0, 0) == 100 && OverlayWindow.ResizePercent(100, 340, 194, 340, 194) == 200
+                    && OverlayWindow.ResizePercent(100, 340, 194, -170, -97) == 75 && OverlayWindow.ResizePercent(150, 510, 291, 51, 29) == 165
+                    && OverlayWindow.ResizePercent(100, 340, 194, 1000, 1000) == 200, "Corner drag maps to Size % and stays within 75-200");
                 results.Add("RESULT " + results.Count + " checks passed. Mocked API; no live account contacted.");
                 File.WriteAllLines(Path.Combine(folder, "self-test.txt"), results); return 0;
             }

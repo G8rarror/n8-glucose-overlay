@@ -22,7 +22,7 @@ A small native Windows 11 application displaying glucose readings from [Gluroo](
 2. Double-click **N8GlucoseOverlay.exe**. If Windows shows **"Windows protected your PC"**, click **More info → Run anyway** (see [Windows warning](#windows-warning)).
 3. Find your site URL and credential: in Gluroo, the Nightscout URL and **API Secret Token**; on a Nightscout site, its address and a read-only access token (details below).
 4. Paste both into N8's Settings window, pick the matching credential format, and click **Save & connect**.
-5. Drag the overlay where you want it (`Ctrl+Alt+G` toggles move mode), then lock it. Run **Install.cmd** if you want a Start menu entry.
+5. Drag the overlay where you want it (`Ctrl+Alt+G` toggles move mode; drag the bottom-right corner to resize), then lock it. Run **Install.cmd** if you want a Start menu entry. Run **Install.cmd** if you want a Start menu entry.
 6. Optional: after two weeks or more of readings, choose **Fit estimate to my data…** in the tray menu (see [Reading states](#reading-states)).
 
 ## Run
@@ -66,6 +66,7 @@ Then open **N8 Glucose Overlay** from Start. To update, exit the app from the tr
 | Open settings | Double-click tray icon, or right-click → Settings |
 | Lock / move | `Ctrl+Alt+G`, or tray → click-through locked / move mode |
 | Reposition | Switch to move mode and drag the panel, then lock it |
+| Resize | In move mode, drag the grip in the bottom-right corner (or Settings → Overlay → Size %, 75–200) |
 | Hide / show | `Ctrl+Alt+H`, or tray menu |
 | Recover position | Tray → Move to primary display |
 | Choose a monitor | Settings → Overlay → display preset → Top right |

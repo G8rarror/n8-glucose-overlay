@@ -130,13 +130,57 @@ namespace N8
                 }
             }
         }
+        private bool resizing;
+        private System.Drawing.Point resizeStart;
+        private int resizeStartPercent, resizeStartWidth, resizeStartHeight;
+        private bool InResizeGrip(System.Drawing.Point p)
+        {
+            float scale = settings.ScalePercent / 100f * renderDpi / 96f;
+            return !settings.Locked && p.X / scale >= 304 && p.Y / scale >= 158;
+        }
+        // Size from a drag: the average of the horizontal and vertical stretch, kept to the Settings range.
+        public static int ResizePercent(int startPercent, int startWidth, int startHeight, int dx, int dy)
+        {
+            double stretch = ((startWidth + dx) / (double)startWidth + (startHeight + dy) / (double)startHeight) / 2;
+            return Math.Max(75, Math.Min(200, (int)Math.Round(startPercent * stretch)));
+        }
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (!settings.Locked && e.Button == MouseButtons.Left)
+            if (settings.Locked || e.Button != MouseButtons.Left) return;
+            if (InResizeGrip(e.Location))
             {
-                Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
+                resizing = true; Capture = true; resizeStart = Cursor.Position;
+                float scale = settings.ScalePercent / 100f * renderDpi / 96f;
+                resizeStartPercent = settings.ScalePercent; resizeStartWidth = (int)Math.Ceiling(340 * scale); resizeStartHeight = (int)Math.Ceiling(194 * scale);
+                return;
             }
+            Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (resizing)
+            {
+                var now = Cursor.Position;
+                int percent = ResizePercent(resizeStartPercent, resizeStartWidth, resizeStartHeight, now.X - resizeStart.X, now.Y - resizeStart.Y);
+                if (percent != settings.ScalePercent) { settings.ScalePercent = percent; Render(); }
+                return;
+            }
+            Cursor = InResizeGrip(e.Location) ? Cursors.SizeNWSE : Cursors.Default;
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!resizing) return;
+            resizing = false; Capture = false;
+            ClampToScreen(); Render();
+            if (PositionChanged != null) PositionChanged();
+        }
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (resizing && !Capture) { resizing = false; ClampToScreen(); if (PositionChanged != null) PositionChanged(); }
         }
         protected override void WndProc(ref Message m)
         {
@@ -158,6 +202,9 @@ namespace N8
         {
             float scale = s.ScalePercent / 100f * dpiScale;
             var bitmap = new Bitmap((int)Math.Ceiling(340 * scale), (int)Math.Ceiling(194 * scale), PixelFormat.Format32bppPArgb);
+            // A new bitmap takes the system DPI. Pin it to 96 so point-size fonts are not scaled a
+            // second time on top of dpiScale (at 150% display scaling text overflowed its boxes).
+            bitmap.SetResolution(96, 96);
             using (var g = Graphics.FromImage(bitmap))
             {
                 g.Clear(Color.Transparent); g.ScaleTransform(scale, scale);
@@ -170,6 +217,14 @@ namespace N8
                         using (var border = new Pen(Color.FromArgb(75, 135, 158, 174))) g.DrawPath(border, shape);
                     }
                     if (!s.Locked) using (var pen = new Pen(Color.FromArgb(93, 223, 203), 2)) g.DrawPath(pen, shape);
+                }
+                if (!s.Locked)
+                {
+                    // Resize grip, bottom-right. The filled triangle keeps it clickable at 0% panel opacity.
+                    using (var fill = new SolidBrush(Color.FromArgb(150, 13, 22, 31)))
+                        g.FillPolygon(fill, new[] { new PointF(334, 166), new PointF(334, 188), new PointF(312, 188) });
+                    using (var pen = new Pen(Color.FromArgb(93, 223, 203), 2))
+                        for (int i = 0; i < 3; i++) g.DrawLine(pen, 331, 171 + i * 5, 317 + i * 5, 185);
                 }
                 var r = state.Reading;
                 bool stale = r != null && r.IsStale(now, s.StaleMinutes);
@@ -195,7 +250,7 @@ namespace N8
                 Text(g, pumpText, 160, 127, 9, FontStyle.Regular, pumpLate ? amber : Color.FromArgb(160, 178, 192), 162, 18, StringAlignment.Far);
                 string age = r == null ? "No reading received" : "Read " + r.Time.ToLocalTime().ToString("dd MMM · HH:mm:ss") + "  ·  " + Age(now - r.Time);
                 Text(g, age, 20, 150, 9, FontStyle.Regular, Color.FromArgb(227, 235, 242), 303, 18);
-                string status = !s.Locked ? "MOVE MODE · drag here · Ctrl+Alt+G to lock" : state.Status;
+                string status = !s.Locked ? "MOVE · drag to move · corner to resize · Ctrl+Alt+G" : state.Status;
                 if (stale && s.Locked) status = "STALE · last known reading · " + state.Status;
                 string threshold = r == null || stale || state.Error || !s.Locked ? null : r.ThresholdText(s.Mmol);
                 Text(g, threshold ?? status, 20, 171, 8, threshold != null ? FontStyle.Bold : FontStyle.Regular, threshold != null ? amber : accent, 301, 17);
