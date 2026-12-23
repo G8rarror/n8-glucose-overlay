@@ -22,10 +22,15 @@ namespace N8
         public int PollSeconds { get; set; }
         public bool Mmol { get; set; }
         public bool Locked { get; set; }
+        /// <summary>Serve GET /metrics for Prometheus. Off by default.</summary>
+        public bool MetricsEnabled { get; set; }
+        public int MetricsPort { get; set; }
+        /// <summary>Comma-separated IP addresses allowed to read /metrics (the Prometheus server).</summary>
+        public string MetricsAllowFrom { get; set; }
         public Settings()
         {
             X = 40; Y = 40; ScalePercent = 100; PanelOpacity = 78;
-            StaleMinutes = 10; PollSeconds = 120; Locked = true;
+            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102;
         }
         public void Validate()
         {
@@ -33,6 +38,7 @@ namespace N8
             PanelOpacity = Math.Max(0, Math.Min(95, PanelOpacity));
             StaleMinutes = Math.Max(5, Math.Min(30, StaleMinutes));
             PollSeconds = Math.Max(120, Math.Min(900, PollSeconds));
+            if (MetricsPort < 1024 || MetricsPort > 65535) MetricsPort = 9102;
         }
         public Settings Copy() { return (Settings)MemberwiseClone(); }
     }

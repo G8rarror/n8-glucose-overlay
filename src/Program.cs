@@ -10,7 +10,7 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("A secondary Nightscout and Gluroo glucose display for Windows")]
 [assembly: AssemblyCompany("N8")]
 [assembly: AssemblyProduct("N8 Glucose Overlay")]
-[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace N8
 {

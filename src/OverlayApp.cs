@@ -131,6 +131,7 @@ namespace N8
             timer.Interval = 1000;
             timer.Tick += async delegate { await TickAsync(); };
             timer.Start();
+            RestartMetrics();
             if (startupError != null && !quiet) MessageBox.Show(startupError, "N8 Glucose Overlay", MessageBoxButtons.OK, MessageBoxIcon.Information);
             if (!Demo && header == null && !quiet) OpenSettings();
         }
@@ -166,7 +167,7 @@ namespace N8
                 policy.Next = DateTimeOffset.UtcNow.AddMinutes(15);
                 Overlay.State.Error = true; Overlay.State.Status = "Could not save request limit · paused 15m";
             }
-            Overlay.Apply(Config); SavePosition(); UpdateMenus();
+            Overlay.Apply(Config); SavePosition(); UpdateMenus(); RestartMetrics();
             if (settingsWindow != null) settingsWindow.Text = "N8 Glucose Overlay · Settings";
             // The timer initiates the request after this event returns.
         }
@@ -248,11 +249,35 @@ namespace N8
             if (!exiting)
             {
                 Overlay.Render();
+                if (metrics != null) metrics.Update(MetricsSnapshot.From(Overlay.State, Config, DateTimeOffset.UtcNow));
                 var r = Overlay.State.Reading;
                 var ins = Overlay.State.Insulin;
                 string iob = ins != null && ins.IsShowable(DateTimeOffset.UtcNow) ? " · IOB " + ins.IobText() + "u" : "";
                 string tip = "N8 · " + (Demo ? "DEMO · " : "") + (r == null ? Overlay.State.Status : r.Value(Config.Mmol) + " " + (Config.Mmol ? "mmol/L" : "mg/dL") + " " + r.Arrow + iob + " · " + OverlayWindow.Age(DateTimeOffset.UtcNow - r.Time) + (r.IsStale(DateTimeOffset.UtcNow, Config.StaleMinutes) ? " · STALE" : ""));
                 tray.Text = tip.Substring(0, Math.Min(63, tip.Length));
+            }
+        }
+        private MetricsExporter metrics;
+        private string metricsKey;
+        /// <summary>Why the metrics endpoint is not running, for the Settings tab; null when it runs or is off.</summary>
+        public string MetricsProblem { get; private set; }
+        public MetricsExporter Metrics { get { return metrics; } }
+        private void RestartMetrics()
+        {
+            string key = Config.MetricsEnabled ? Config.MetricsPort + "|" + (Config.MetricsAllowFrom ?? "") : null;
+            if (key == metricsKey && (metrics != null || key == null)) return;
+            if (metrics != null) { metrics.Dispose(); metrics = null; }
+            metricsKey = key; MetricsProblem = null;
+            if (key == null) return;
+            try
+            {
+                metrics = new MetricsExporter(Config.MetricsPort, MetricsExporter.ParseAllowList(Config.MetricsAllowFrom), Application.ProductVersion);
+                metrics.Update(MetricsSnapshot.From(Overlay.State, Config, DateTimeOffset.UtcNow));
+            }
+            catch (Exception ex)
+            {
+                MetricsProblem = ex is System.Net.Sockets.SocketException ? "Port " + Config.MetricsPort + " is in use or blocked." : ex.Message;
+                if (!quiet) tray.ShowBalloonTip(8000, "N8 · Prometheus metrics", "Metrics endpoint not started: " + MetricsProblem, ToolTipIcon.Warning);
             }
         }
         private string Source { get { return Credentials.SourceName(Config.Server); } }
@@ -327,6 +352,7 @@ namespace N8
             if (exiting) return;
             exiting = true; generation++; timer.Stop(); timer.Dispose(); request.Cancel();
             SystemEvents.DisplaySettingsChanged -= DisplayChanged;
+            if (metrics != null) { metrics.Dispose(); metrics = null; }
             if (settingsWindow != null) settingsWindow.Dispose();
             tray.Visible = false; tray.ContextMenuStrip.Dispose(); tray.Dispose();
             Overlay.Dispose(); TrayIcon.Dispose(); client.Dispose(); request.Dispose();

@@ -114,6 +114,18 @@ It uses your saved connection, sends one GET request to Gluroo's documented trea
 
 The IOB row shows the site's own insulin-on-board figure from `GET /api/v1/devicestatus.json?count=1`: Gluroo's `glurooIob`, Loop's `loop.iob.iob`, or AndroidAPS/Trio/OpenAPS `openaps.iob.iob`. It is fetched with a glucose poll at most every 10 minutes and hidden once 25 minutes old. With Gluroo it needs pump data in Gluroo; [docs/PUMP_DATA.md](docs/PUMP_DATA.md) explains how to get Tandem pump data there, either with Gluroo's built-in Tandem connection or with [tconnectsync](https://github.com/jwoglom/tconnectsync) and the helper scripts in [`tools/tconnectsync`](tools/tconnectsync). It is only as current as the pump data on the site: Tandem's phone app uploads about hourly, so recent boluses may be missing. `pump data Xm old` shows that age, in amber after 75 minutes. On the PC running tconnectsync it is read locally from `%LOCALAPPDATA%\tconnectsync\sync.log`. On other PCs it is estimated from the newest pump basal or bolus in `GET /api/v1/treatments.json?count=5` and marked `~`; it can read older than the truth, never newer. The pump screen is the authoritative IOB.
 
+## Prometheus metrics (optional)
+
+Settings → **Metrics** can serve the overlay's current values at `GET /metrics` for a Prometheus server on your network, so a Grafana dashboard can chart them. Series are `n8_glucose_mgdl`, `n8_glucose_delta_mgdl`, `n8_glucose_trend`, `n8_glucose_reading_age_seconds`, `n8_estimate_20m_mgdl` with `_low_` / `_high_`, `n8_iob_units`, `n8_pump_data_age_seconds`, and `n8_stale`, `n8_offline`, `n8_low_notice` (0/1). Unknown values are left out; simulated demo readings are never exported. It reuses what the overlay already fetched, so it adds no requests to Nightscout, and no credential or site address appears in it.
+
+It is off by default. When on, only the IP addresses you list get an answer; Windows Firewall must also let them in. Run as administrator:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Allow-Metrics.ps1 -AllowFrom 192.168.0.50   # -Remove to undo
+```
+
+This is health data: keep the Prometheus server and dashboard behind a login, and do not build alarms on these series. The CGM remains the alarm.
+
 ## Troubleshooting
 
 | Symptom | What to check |

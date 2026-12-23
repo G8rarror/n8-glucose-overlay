@@ -266,6 +266,7 @@ namespace N8
                 Check(OverlayWindow.ResizePercent(100, 340, 194, 0, 0) == 100 && OverlayWindow.ResizePercent(100, 340, 194, 340, 194) == 200
                     && OverlayWindow.ResizePercent(100, 340, 194, -170, -97) == 75 && OverlayWindow.ResizePercent(150, 510, 291, 51, 29) == 165
                     && OverlayWindow.ResizePercent(100, 340, 194, 1000, 1000) == 200, "Corner drag maps to Size % and stays within 75-200");
+                MetricsChecks(now);
                 results.Add("RESULT " + results.Count + " checks passed. Mocked API; no live account contacted.");
                 File.WriteAllLines(Path.Combine(folder, "self-test.txt"), results); return 0;
             }
@@ -379,6 +380,51 @@ namespace N8
             SaveImage(folder, "overlay-text-only.png", new Settings { PanelOpacity = 0 }, state, now);
             using (var icon = OverlayApp.MakeIcon()) using (var file = File.Create(Path.Combine(folder, "N8.ico"))) icon.Save(file);
             return 0;
+        }
+        private static void MetricsChecks(DateTimeOffset now)
+        {
+            var settings = new Settings();
+            var state = new DisplayState { Reading = new Reading { Mgdl = 84, Direction = "SingleDown", Time = now.AddMinutes(-2), Delta = -9, Forecast = 62, ForecastLow = 50, ForecastHigh = 74, LowInMinutes = 15 },
+                Insulin = new InsulinStatus { Iob = 1.25, Fetched = now }, PumpData = now.AddMinutes(-30) };
+            string text = MetricsSnapshot.From(state, settings, now).Render(now, "1.3.0.0");
+            Check(text.Contains("\nn8_glucose_mgdl 84\n") && text.Contains("n8_glucose_trend{direction=\"SingleDown\"} -2\n") && text.Contains("\nn8_glucose_delta_mgdl -9\n")
+                && text.Contains("\nn8_estimate_20m_mgdl 62\n") && text.Contains("\nn8_estimate_20m_low_mgdl 50\n") && text.Contains("\nn8_estimate_20m_high_mgdl 74\n")
+                && text.Contains("\nn8_iob_units 1.25\n") && text.Contains("\nn8_pump_data_age_seconds 1800\n") && text.Contains("\nn8_glucose_reading_age_seconds 120\n")
+                && text.Contains("\nn8_low_notice 1\n") && text.Contains("\nn8_stale 0\n") && text.Contains("\nn8_offline 0\n"), "Metrics: current values in Prometheus text format");
+            Check(!text.Contains("api-secret") && !text.Contains("Server") && text.Split('\n').All(l => l.Length == 0 || l.StartsWith("# ") || l.StartsWith("n8_")), "Metrics: only n8_ series, no connection details");
+            string stale = MetricsSnapshot.From(state, settings, now.AddMinutes(30)).Render(now.AddMinutes(30), "x");
+            Check(stale.Contains("\nn8_stale 1\n") && stale.Contains("\nn8_low_notice 0\n") && !stale.Contains("n8_estimate_20m_mgdl") && !stale.Contains("n8_glucose_delta_mgdl"), "Metrics: stale reading drops estimate, delta and notice");
+            string demo = MetricsSnapshot.From(new DisplayState { Demo = true, Reading = state.Reading }, settings, now).Render(now, "x");
+            Check(demo.Contains("\nn8_overlay_demo 1\n") && !demo.Contains("n8_glucose_mgdl"), "Metrics: simulated readings are never exported");
+            bool rejected = true;
+            foreach (var bad in new[] { "", "0.0.0.0", "192.168.0.0/24", "*", "prometheus.local" })
+                try { MetricsExporter.ParseAllowList(bad); rejected = false; } catch (ArgumentException) { }
+            Check(rejected && MetricsExporter.ParseAllowList("192.168.0.50").Count == 1, "Metrics: allow list takes single IP addresses only");
+            using (var allowed = new MetricsExporter(0, new[] { IPAddress.Loopback }, "t", IPAddress.Loopback))
+            using (var denied = new MetricsExporter(0, new[] { IPAddress.Parse("192.0.2.1") }, "t", IPAddress.Loopback))
+            {
+                allowed.Update(MetricsSnapshot.From(state, settings, DateTimeOffset.UtcNow));
+                string ok = RawGet(allowed.Port, "/metrics"), missing = RawGet(allowed.Port, "/"), refused = RawGet(denied.Port, "/metrics");
+                Check(ok.StartsWith("HTTP/1.1 200") && ok.Contains("text/plain; version=0.0.4") && ok.Contains("n8_glucose_mgdl 84"), "Metrics endpoint answers GET /metrics from an allowed address");
+                Check(missing.StartsWith("HTTP/1.1 404") && !missing.Contains("n8_"), "Metrics endpoint serves nothing but /metrics");
+                Thread.Sleep(200);
+                Check(refused.Length == 0 && denied.Refused == 1, "Metrics endpoint sends nothing to an address not on the allow list");
+            }
+        }
+        private static string RawGet(int port, string path)
+        {
+            using (var client = new System.Net.Sockets.TcpClient())
+            {
+                client.Connect(IPAddress.Loopback, port);
+                client.ReceiveTimeout = 5000;
+                var stream = client.GetStream();
+                var request = Encoding.ASCII.GetBytes("GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                try { stream.Write(request, 0, request.Length); } catch (IOException) { }
+                var memory = new MemoryStream(); var buffer = new byte[8192]; int n;
+                try { while ((n = stream.Read(buffer, 0, buffer.Length)) > 0) memory.Write(buffer, 0, n); }
+                catch (IOException) { }
+                return Encoding.UTF8.GetString(memory.ToArray());
+            }
         }
         private static void SaveImage(string folder, string name, Settings settings, DisplayState state, DateTimeOffset now)
         {

@@ -9,8 +9,9 @@ namespace N8
         private readonly OverlayApp app;
         private readonly TextBox server = new TextBox(), secret = new TextBox();
         private readonly ComboBox credentialType = new ComboBox(), units = new ComboBox(), monitors = new ComboBox();
-        private readonly NumericUpDown x = Number(-100000, 100000), y = Number(-100000, 100000), scale = Number(75, 200), opacity = Number(0, 95), stale = Number(5, 30), poll = Number(120, 900);
-        private readonly CheckBox demo = new CheckBox(), locked = new CheckBox(), showSecret = new CheckBox();
+        private readonly NumericUpDown x = Number(-100000, 100000), y = Number(-100000, 100000), scale = Number(75, 200), opacity = Number(0, 95), stale = Number(5, 30), poll = Number(120, 900), metricsPort = Number(1024, 65535);
+        private readonly CheckBox demo = new CheckBox(), locked = new CheckBox(), showSecret = new CheckBox(), metricsEnabled = new CheckBox();
+        private readonly TextBox metricsAllow = new TextBox();
         private readonly Label feedback = new Label();
         private bool clearCredential;
         public SettingsWindow(OverlayApp application)
@@ -27,6 +28,7 @@ namespace N8
             var tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(18, 10) };
             var connection = Page(tabs, "Connection");
             var appearance = Page(tabs, "Overlay");
+            var metricsPage = Page(tabs, "Metrics");
             var about = Page(tabs, "About");
             Heading(connection, "Connect to Nightscout", 20);
             LabelAt(connection, "Gluroo: Connections → DIY / Nightscout (Loop) gives the URL and API secret.\nOwn Nightscout: your site address, plus a read-only access token (Admin Tools).", 56, 55);
@@ -61,8 +63,18 @@ namespace N8
             LabelAt(appearance, "Display units", 398, 24); appearance.Controls.Add(units);
             locked.Text = "Lock position and pass clicks through"; locked.SetBounds(235, 425, 330, 30); appearance.Controls.Add(locked);
 
+            Heading(metricsPage, "Prometheus metrics", 20);
+            LabelAt(metricsPage, "Serves the overlay's current values (glucose, trend, 20-minute estimate, IOB, pump data age, stale / offline / low notice) at GET /metrics for a Prometheus server on your network. No extra requests to Nightscout; credentials are never exposed.\n\nOnly the addresses listed below get an answer. Windows Firewall must also allow the port; see the README.", 58, 120);
+            metricsEnabled.Text = "Serve /metrics for Prometheus"; metricsEnabled.SetBounds(24, 184, 400, 30); metricsPage.Controls.Add(metricsEnabled);
+            AddNumber(metricsPage, "Port", metricsPort, 222, 24);
+            LabelAt(metricsPage, "Allow only these IP addresses (comma-separated)", 295, 24);
+            metricsAllow.SetBounds(24, 322, 540, 28); metricsAllow.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; metricsPage.Controls.Add(metricsAllow);
+            var m = app.Metrics;
+            LabelAt(metricsPage, app.MetricsProblem != null ? "Not running: " + app.MetricsProblem : m != null ? "Running on port " + m.Port + " · served " + m.Served + " · refused " + m.Refused + " since start." : "Off.", 362, 24);
+            LabelAt(metricsPage, "Display only. Do not build alarms on these metrics; the CGM and its alerts remain the alarm.", 392, 48);
+
             Heading(about, "Small window. Clear context.", 20);
-            LabelAt(about, "Version 1.2.1 · Native Windows desktop app\n\nTray: settings, show / hide, move / lock, refresh, exit.\nDrag in move mode (corner grip resizes), then lock to restore click-through.\nPanel opacity 0% leaves only the text visible.\nPosition is kept within a connected display.\n\nWorks over desktop and borderless-windowed games.\nExclusive fullscreen and protected game surfaces may cover it.\n\nSecondary display only. Use your CGM or meter for treatment\ndecisions. This app supplies no alarms or dosing advice.\n\nWorks with Gluroo and Nightscout. Readings can be delayed.\nThe displayed time is the measurement time in your local zone.\nCredentials are encrypted with Windows DPAPI for your user.\nNo credentials are logged; readings stay on this PC.", 65, 345);
+            LabelAt(about, "Version 1.3.0 · Native Windows desktop app\n\nTray: settings, show / hide, move / lock, refresh, exit.\nDrag in move mode (corner grip resizes), then lock to restore click-through.\nPanel opacity 0% leaves only the text visible.\nPosition is kept within a connected display.\n\nWorks over desktop and borderless-windowed games.\nExclusive fullscreen and protected game surfaces may cover it.\n\nSecondary display only. Use your CGM or meter for treatment\ndecisions. This app supplies no alarms or dosing advice.\n\nWorks with Gluroo and Nightscout. Readings can be delayed.\nThe displayed time is the measurement time in your local zone.\nCredentials are encrypted with Windows DPAPI for your user.\nNo credentials are logged; readings stay on this PC unless you turn on Prometheus metrics.", 65, 345);
             var link = new LinkLabel { Text = "Nightscout security and access tokens", Location = new Point(24, 422), AutoSize = true };
             link.LinkClicked += delegate { System.Diagnostics.Process.Start("https://nightscout.github.io/nightscout/security/"); }; about.Controls.Add(link);
 
@@ -77,6 +89,7 @@ namespace N8
             server.Text = app.Config.Server ?? ""; x.Value = Clamp(app.Config.X, x); y.Value = Clamp(app.Config.Y, y);
             scale.Value = app.Config.ScalePercent; opacity.Value = app.Config.PanelOpacity; stale.Value = app.Config.StaleMinutes; poll.Value = app.Config.PollSeconds;
             units.SelectedIndex = app.Config.Mmol ? 1 : 0; locked.Checked = app.Config.Locked; demo.Checked = app.Demo;
+            metricsEnabled.Checked = app.Config.MetricsEnabled; metricsPort.Value = Clamp(app.Config.MetricsPort, metricsPort); metricsAllow.Text = app.Config.MetricsAllowFrom ?? "";
             if (!app.Overlay.HotkeysAvailable) feedback.Text = "Global shortcuts are unavailable in this session. Use the tray controls.";
         }
         private void Save(object sender, EventArgs e)
@@ -94,6 +107,8 @@ namespace N8
                 if (!demo.Checked && !clearCredential && string.IsNullOrEmpty(next.ProtectedCredential)) throw new ArgumentException("Enter an API credential or turn on the offline demo.");
                 next.X = (int)x.Value; next.Y = (int)y.Value; next.ScalePercent = (int)scale.Value; next.PanelOpacity = (int)opacity.Value;
                 next.StaleMinutes = (int)stale.Value; next.PollSeconds = (int)poll.Value; next.Mmol = units.SelectedIndex == 1; next.Locked = locked.Checked;
+                next.MetricsEnabled = metricsEnabled.Checked; next.MetricsPort = (int)metricsPort.Value; next.MetricsAllowFrom = metricsAllow.Text.Trim();
+                if (next.MetricsEnabled) next.MetricsAllowFrom = string.Join(", ", MetricsExporter.ParseAllowList(next.MetricsAllowFrom));
                 app.ApplySettings(next, demo.Checked);
                 secret.Text = ""; Close();
             }
