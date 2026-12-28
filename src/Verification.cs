@@ -66,9 +66,32 @@ namespace N8
             Check(FittedModelStore.Load(root) == null, "A damaged saved fit is ignored (damped trend shown)");
             FittedModelStore.Delete(root);
             Check(FittedModelStore.Load(root) == null, "Deleted fit is gone");
+            AutoRefitChecks(root, fit);
             if (fit.Model != null)
                 File.WriteAllText(Path.Combine(folder, "synthetic-fit.txt"), string.Join(" ", fit.Model.Coefficients.Select(c => c.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture))) + "\r\n" +
                     string.Join(" ", fit.Model.Low10.Concat(fit.Model.High90).Select(c => c.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))) + "\r\n" + fit.Samples + " " + fit.Model.FittedMiss + " " + fit.Model.DampedMiss + " " + fit.Model.WeeksBetter + "\r\n");
+        }
+        private static void AutoRefitChecks(string root, ModelFitter.Result fit)
+        {
+            var now = new DateTimeOffset(2026, 12, 28, 12, 0, 0, TimeSpan.Zero);
+            Check(ModelFitter.RefitDue(now, null, null) && ModelFitter.RefitDue(now, now.AddDays(-31), null) && !ModelFitter.RefitDue(now, now.AddDays(-10), null) &&
+                !ModelFitter.RefitDue(now, now.AddDays(-40), now.AddDays(-5)) && ModelFitter.RefitDue(now, null, now.AddDays(-30)), "Automatic refit is due monthly from the newer of the fit date and the last check");
+            Func<bool, double, double?, double, ModelFitter.Result> r = (usable, fitted, current, damped) => new ModelFitter.Result
+            { Usable = usable, CurrentMiss = current, Model = new FittedModel { FittedMiss = fitted, DampedMiss = damped } };
+            var inUse = LearnedEstimate.Reference;
+            Check(ModelFitter.Decide(r(true, 15, null, 17), null) == ModelFitter.AutoAction.Use, "Automatic refit uses a passing fit when none is in use");
+            Check(ModelFitter.Decide(r(true, 15, 15.5, 17), inUse) == ModelFitter.AutoAction.Use && ModelFitter.Decide(r(true, 15.6, 15.5, 17), inUse) == ModelFitter.AutoAction.Keep, "Automatic refit replaces the fit in use only when no worse on the same readings");
+            Check(ModelFitter.Decide(r(false, 17, 16, 17), inUse) == ModelFitter.AutoAction.Keep && ModelFitter.Decide(r(false, 17, null, 17), null) == ModelFitter.AutoAction.Keep, "Automatic refit never uses a fit that failed its checks");
+            Check(ModelFitter.Decide(r(false, 18, 19, 17), inUse) == ModelFitter.AutoAction.Revert && ModelFitter.Decide(r(true, 16.9, 17.5, 17), inUse) == ModelFitter.AutoAction.Use, "Automatic refit drops a fit that no longer beats the damped trend");
+            Check(ModelFitter.Decide(new ModelFitter.Result { Reason = "Not enough history" }, inUse) == ModelFitter.AutoAction.Keep && ModelFitter.Decide(null, inUse) == ModelFitter.AutoAction.Keep, "Automatic refit changes nothing without enough history");
+            var scored = ModelFitter.Fit(Synthetic(21), inUse);
+            Check(scored.CurrentMiss != null && scored.CurrentMiss > 0 && scored.CurrentMiss < 100 && fit.CurrentMiss == null, "Fit scores the fit in use on the same readings");
+            Check(AutoRefitLog.LastCheck(root) == null, "No refit check recorded yet");
+            AutoRefitLog.Append(root, now, ModelFitter.AutoAction.Keep, scored);
+            AutoRefitLog.Append(root, now.AddDays(1), ModelFitter.AutoAction.Use, scored);
+            var logged = File.ReadAllText(Path.Combine(root, AutoRefitLog.FileName));
+            Check(AutoRefitLog.LastCheck(root) == now.AddDays(1) && logged.Contains("\tUse\t") && !logged.Contains("sgv"), "Refit log records the decision and numbers, not readings");
+            File.Delete(Path.Combine(root, AutoRefitLog.FileName));
         }
         public static int Run(string[] args)
         {

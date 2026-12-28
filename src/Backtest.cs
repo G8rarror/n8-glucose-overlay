@@ -40,8 +40,10 @@ namespace N8
             if (file == null || !File.Exists(file)) return 2;
             int o = Array.IndexOf(args, "--output");
             string folder = o >= 0 && o + 1 < args.Length ? args[o + 1] : Path.GetDirectoryName(Path.GetFullPath(file));
-            var result = ModelFitter.Fit(Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5)));
+            var current = FittedModelStore.Load(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "N8GlucoseOverlay"));
+            var result = ModelFitter.Fit(Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5)), current);
             var b = new StringBuilder(ModelFitter.Report(result, false));
+            b.AppendLine("Automatic refit would: " + ModelFitter.Decide(result, current));
             if (result.Model != null)
             {
                 var m = result.Model;

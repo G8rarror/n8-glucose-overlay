@@ -34,8 +34,42 @@ namespace N8
         private readonly bool quiet;
         private readonly ForecastLog forecastLog;
         private readonly string root;
-        private readonly ToolStripMenuItem fitMenu, unfitMenu;
+        private readonly ToolStripMenuItem fitMenu, unfitMenu, autoFitMenu;
         private bool fitting;
+        private DateTimeOffset autoAttempt = DateTimeOffset.MinValue;
+        /// <summary>
+        /// Monthly automatic refit (Settings.AutoRefit). Checked every 10 minutes; runs when due, at most one try a day, never while
+        /// the site is pausing requests. One history GET like the tray item. Changes only what ModelFitter.Decide allows.
+        /// </summary>
+        private async Task AutoRefitAsync()
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!Config.AutoRefit || Demo || fitting || exiting || header == null || string.IsNullOrEmpty(Config.Server) || policy.Unauthorized) return;
+            if (policy.Next - now > TimeSpan.FromMinutes(20) || now - autoAttempt < TimeSpan.FromDays(1)) return;
+            var current = LearnedEstimate.Current;
+            if (!ModelFitter.RefitDue(now, current == null ? null : current.Fitted, AutoRefitLog.LastCheck(root))) return;
+            autoAttempt = now; fitting = true; UpdateMenus();
+            try
+            {
+                string json = await client.FetchHistoryJsonAsync(Config.Server, header, now.AddDays(-GlurooClient.FitDays), CancellationToken.None);
+                if (exiting || !Config.AutoRefit) return;
+                var result = await Task.Run(() => ModelFitter.Fit(Reading.ParseAll(json, DateTimeOffset.UtcNow), current));
+                if (exiting || !ReferenceEquals(current, LearnedEstimate.Current)) return;
+                var action = ModelFitter.Decide(result, current);
+                if (action == ModelFitter.AutoAction.Use) { FittedModelStore.Save(root, result.Model); LearnedEstimate.Current = result.Model; }
+                else if (action == ModelFitter.AutoAction.Revert) { FittedModelStore.Delete(root); LearnedEstimate.Current = null; }
+                AutoRefitLog.Append(root, DateTimeOffset.UtcNow, action, result);
+                string f = "0.0";
+                if (!quiet && action == ModelFitter.AutoAction.Use)
+                    tray.ShowBalloonTip(10000, "N8 · Estimate refitted", "Monthly refit to the last " + result.Days.ToString("0", CultureInfo.InvariantCulture) + " days: average miss " + result.Model.FittedMiss.ToString(f, CultureInfo.InvariantCulture) +
+                        " mg/dL (fit in use " + (result.CurrentMiss == null ? "none" : result.CurrentMiss.Value.ToString(f, CultureInfo.InvariantCulture)) + ", damped trend " + result.Model.DampedMiss.ToString(f, CultureInfo.InvariantCulture) + "). Low notices unchanged.", ToolTipIcon.Info);
+                else if (!quiet && action == ModelFitter.AutoAction.Revert)
+                    tray.ShowBalloonTip(10000, "N8 · Estimate reset", "The fitted estimate no longer beat the built-in damped trend on the last " + result.Days.ToString("0", CultureInfo.InvariantCulture) + " days, so the damped trend is shown again. Low notices unchanged.", ToolTipIcon.Info);
+            }
+            catch (ApiException ex) { if (ex.StatusCode == 429) Failure(429, "Daily API limit · paused until 00:00 UTC"); }
+            catch (Exception) { }
+            finally { fitting = false; if (!exiting) UpdateMenus(); }
+        }
         private string EstimateSummary()
         {
             var m = LearnedEstimate.Current;
@@ -59,7 +93,8 @@ namespace N8
             try
             {
                 string json = await client.FetchHistoryJsonAsync(Config.Server, header, DateTimeOffset.UtcNow.AddDays(-GlurooClient.FitDays), CancellationToken.None);
-                var result = await Task.Run(() => ModelFitter.Fit(Reading.ParseAll(json, DateTimeOffset.UtcNow)));
+                var inUse = LearnedEstimate.Current;
+                var result = await Task.Run(() => ModelFitter.Fit(Reading.ParseAll(json, DateTimeOffset.UtcNow), inUse));
                 string report = ModelFitter.Report(result, Config.Mmol);
                 if (!result.Usable) { MessageBox.Show(report + "\nThe shown estimate is unchanged.", title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
                 if (MessageBox.Show(report + "\nShow the fitted estimate from now on?", title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
@@ -122,6 +157,12 @@ namespace N8
             });
             fitMenu = new ToolStripMenuItem("Fit estimate to my data…", null, async delegate { await FitAsync(); }); menu.Items.Add(fitMenu);
             unfitMenu = new ToolStripMenuItem("Stop using fitted estimate", null, delegate { StopFitted(); }); menu.Items.Add(unfitMenu);
+            autoFitMenu = new ToolStripMenuItem("Refit estimate monthly (automatic)", null, delegate
+            {
+                Config.AutoRefit = !Config.AutoRefit; SavePosition(); UpdateMenus();
+                if (Config.AutoRefit) autoAttempt = DateTimeOffset.MinValue;
+            });
+            menu.Items.Add(autoFitMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
             tray = new NotifyIcon { Icon = TrayIcon, Text = "N8 Glucose Overlay", ContextMenuStrip = menu, Visible = true };
@@ -186,6 +227,7 @@ namespace N8
             seconds++;
             if (seconds % 5 == 0) Overlay.KeepOnTop();
             if (seconds % 60 == 1) RefreshPumpData();
+            if (seconds % 600 == 300) { var _ = AutoRefitAsync(); }
             var now = DateTimeOffset.UtcNow;
             if (Demo)
             {
@@ -324,6 +366,7 @@ namespace N8
             lockMenu.Checked = Config.Locked;
             fitMenu.Enabled = !fitting; fitMenu.Text = fitting ? "Fitting estimate…" : LearnedEstimate.Current == null ? "Fit estimate to my data…" : "Refit estimate to my data…";
             unfitMenu.Enabled = !fitting && LearnedEstimate.Current != null;
+            autoFitMenu.Checked = Config.AutoRefit;
             lockMenu.Text = Config.Locked ? "Click-through locked    Ctrl+Alt+G" : "Move mode    Ctrl+Alt+G";
             visibility.Text = Overlay.Visible ? "Hide overlay    Ctrl+Alt+H" : "Show overlay    Ctrl+Alt+H";
         }

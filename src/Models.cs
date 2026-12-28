@@ -27,6 +27,8 @@ namespace N8
         public int MetricsPort { get; set; }
         /// <summary>Comma-separated IP addresses allowed to read /metrics (the Prometheus server).</summary>
         public string MetricsAllowFrom { get; set; }
+        /// <summary>Refit the 20-minute estimate about monthly and switch only when the new fit passes every check. Off by default.</summary>
+        public bool AutoRefit { get; set; }
         public Settings()
         {
             X = 40; Y = 40; ScalePercent = 100; PanelOpacity = 78;

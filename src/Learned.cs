@@ -142,12 +142,38 @@ namespace N8
             public string Reason;
             public double Days; public int Samples, Lows;
             public double[] FoldFitted = new double[Folds], FoldDamped = new double[Folds];
+            /// <summary>Average miss of the fit already in use on the same estimates; null when none was passed or it is invalid.</summary>
+            public double? CurrentMiss;
+        }
+
+        public enum AutoAction { Keep, Use, Revert }
+
+        /// <summary>
+        /// The monthly automatic refit. Use the new fit only when it passed every check and is no worse than the fit in use on
+        /// the same readings; go back to the damped trend when the fit in use no longer beats it; otherwise change nothing.
+        /// </summary>
+        public static AutoAction Decide(Result r, FittedModel current)
+        {
+            if (r == null || r.Model == null) return AutoAction.Keep;
+            bool hasCurrent = current != null && r.CurrentMiss != null;
+            if (r.Usable && (!hasCurrent || r.Model.FittedMiss <= r.CurrentMiss.Value)) return AutoAction.Use;
+            if (hasCurrent && r.CurrentMiss.Value > r.Model.DampedMiss) return AutoAction.Revert;
+            return AutoAction.Keep;
+        }
+
+        /// <summary>Due when nothing has been checked yet, or the newer of the fit date and the last check is RefitDays old.</summary>
+        public const int RefitDays = 30;
+        public static bool RefitDue(DateTimeOffset now, DateTimeOffset? fitted, DateTimeOffset? lastCheck)
+        {
+            DateTimeOffset? last = fitted;
+            if (lastCheck != null && (last == null || lastCheck > last)) last = lastCheck;
+            return last == null || now - last.Value >= TimeSpan.FromDays(RefitDays);
         }
 
         sealed class Sample { public DateTimeOffset T; public int G; public double V; public double[] X; public double Damped; public double Target; public int Fold; }
 
         /// <summary>readings: any order; duplicates within 30 seconds are dropped.</summary>
-        public static Result Fit(List<Reading> readings)
+        public static Result Fit(List<Reading> readings, FittedModel current = null)
         {
             var d = new List<Reading>();
             foreach (var r in readings.OrderBy(r => r.Time))
@@ -201,6 +227,9 @@ namespace N8
             int better = 0;
             for (int k = 0; k < Folds; k++)
                 if (foldCount[k] > 0) { result.FoldFitted[k] /= foldCount[k]; result.FoldDamped[k] /= foldCount[k]; if (result.FoldFitted[k] < result.FoldDamped[k]) better++; }
+
+            if (current != null && current.IsValid() && samples.Count > 0)
+                result.CurrentMiss = Math.Round(samples.Average(s => Math.Abs(s.G + Dot(current.Coefficients, s.X) - s.Target)), 2);
 
             var final = Train(samples);
             final.FittedUtc = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
@@ -320,6 +349,7 @@ namespace N8
                 b.AppendLine("  Fitted to this history:   " + u(m.FittedMiss));
                 b.AppendLine("  Damped trend (built in):  " + u(m.DampedMiss));
                 b.AppendLine("  Assume no change:         " + u(m.NoChangeMiss));
+                if (r.CurrentMiss != null) b.AppendLine("  Fit in use now:           " + u(r.CurrentMiss.Value));
                 b.AppendLine("Better than the damped trend in " + m.WeeksBetter + " of " + Folds + " weeks. The range held the later reading " + m.InRangePercent + "% of the time (aim: about 80%).");
             }
             b.AppendLine();
@@ -355,6 +385,37 @@ namespace N8
         {
             string path = Path.Combine(root, FileName);
             if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    /// <summary>One line per automatic refit check, beside settings.json: numbers and the decision only, no readings.</summary>
+    public static class AutoRefitLog
+    {
+        public const string FileName = "auto-refit.log";
+        public static void Append(string root, DateTimeOffset now, ModelFitter.AutoAction action, ModelFitter.Result r)
+        {
+            Func<double?, string> f = v => v == null ? "-" : v.Value.ToString("0.00", CultureInfo.InvariantCulture);
+            var m = r == null ? null : r.Model;
+            string line = now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) + "\t" + action +
+                "\tdays=" + (r == null ? "-" : r.Days.ToString("0.0", CultureInfo.InvariantCulture)) + "\tsamples=" + (r == null ? 0 : r.Samples) +
+                "\tnew=" + f(m == null ? (double?)null : m.FittedMiss) + "\tcurrent=" + f(r == null ? null : r.CurrentMiss) +
+                "\tdamped=" + f(m == null ? (double?)null : m.DampedMiss) + "\tweeks=" + (m == null ? 0 : m.WeeksBetter) +
+                "\tinrange=" + (m == null ? 0 : m.InRangePercent) + "\t" + (r == null || r.Usable ? "" : r.Reason) + Environment.NewLine;
+            Directory.CreateDirectory(root);
+            File.AppendAllText(Path.Combine(root, FileName), line, new UTF8Encoding(false));
+        }
+        /// <summary>Time of the last completed check, from the log's last line; null if none.</summary>
+        public static DateTimeOffset? LastCheck(string root)
+        {
+            try
+            {
+                string path = Path.Combine(root, FileName);
+                if (!File.Exists(path)) return null;
+                var last = File.ReadAllLines(path).LastOrDefault(l => l.Length > 0);
+                DateTimeOffset t;
+                return last != null && DateTimeOffset.TryParse(last.Split('\t')[0], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out t) ? t : (DateTimeOffset?)null;
+            }
+            catch (Exception) { return null; }
         }
     }
 }
