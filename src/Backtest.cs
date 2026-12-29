@@ -52,6 +52,10 @@ namespace N8
                 b.AppendLine("low10  " + string.Join(" ", m.Low10.Select(x => x.ToString("0.0", CultureInfo.InvariantCulture))));
                 b.AppendLine("high90 " + string.Join(" ", m.High90.Select(x => x.ToString("0.0", CultureInfo.InvariantCulture))));
                 b.AppendLine("weeks fitted/damped: " + string.Join("  ", Enumerable.Range(0, ModelFitter.Folds).Select(k => result.FoldFitted[k].ToString("0.0", CultureInfo.InvariantCulture) + "/" + result.FoldDamped[k].ToString("0.0", CultureInfo.InvariantCulture))));
+                if (m.Short != null)
+                    foreach (var s in m.Short)
+                        b.AppendLine(s.Minutes + " min fit: miss " + s.FittedMiss.ToString("0.00", CultureInfo.InvariantCulture) + " vs damped " + s.DampedMiss.ToString("0.00", CultureInfo.InvariantCulture) +
+                            "; coefficients " + string.Join(" ", s.Coefficients.Select(x => x.ToString("+0.0000;-0.0000", CultureInfo.InvariantCulture))));
             }
             File.WriteAllText(Path.Combine(folder, "fit-report.txt"), b.ToString(), new UTF8Encoding(false));
             return result.Usable ? 0 : 1;

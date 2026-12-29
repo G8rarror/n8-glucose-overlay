@@ -50,6 +50,107 @@ namespace N8
             }
             return list;
         }
+        private static void HorizonChecks(DateTimeOffset now)
+        {
+            Func<int[], List<Reading>> trace = values => values.Select((v, k) => new Reading { Mgdl = v, Time = now.AddMinutes(-5 * k) }).ToList();
+            var saved = LearnedEstimate.Current;
+            try
+            {
+                LearnedEstimate.Current = null;
+                var flat = trace(new[] { 120, 120, 120, 120, 120, 120 }); TrendModel.Apply(flat);
+                var r = flat[0];
+                Check(r.Ahead != null && r.Ahead.All(a => a != null && Math.Abs(a.Value - 120) < 2), "Damped trend gives 5/10/15-minute estimates; flat stays flat");
+                Check(r.AheadHigh[0] - r.AheadLow[0] < r.AheadHigh[1] - r.AheadLow[1] && r.AheadHigh[1] - r.AheadLow[1] < r.AheadHigh[2] - r.AheadLow[2] && r.AheadHigh[2] - r.AheadLow[2] < r.ForecastHigh - r.ForecastLow, "Ranges widen with the horizon");
+                var fall = trace(new[] { 150, 156, 162, 168, 174, 180 }); TrendModel.Apply(fall);
+                Check(fall[0].Ahead[0] < 150 && fall[0].Ahead[0] > fall[0].Ahead[1] && fall[0].Ahead[1] > fall[0].Ahead[2] && fall[0].Ahead[2] > fall[0].Forecast, "A fall projects lower at each longer horizon");
+
+                // Near a low the damped trend is shown even with a fit in use.
+                var withFit = TrendModel.Default.Copy(); withFit.Model = LearnedEstimate.Reference;
+                var dampedOnly = TrendModel.Default.Copy(); dampedOnly.Learned = false;
+                var near1 = trace(new[] { 95, 95, 95, 95, 95, 95 }); var near2 = trace(new[] { 95, 95, 95, 95, 95, 95 });
+                TrendModel.Apply(near1, withFit); TrendModel.Apply(near2, dampedOnly);
+                Check(near1[0].Forecast == near2[0].Forecast && near1[0].ForecastLow == near2[0].ForecastLow, "At 100 or below the damped trend is shown, not the fitted estimate");
+                var c = trace(new[] { 150, 150, 150, 150, 150, 150 }); var d = trace(new[] { 150, 150, 150, 150, 150, 150 });
+                TrendModel.Apply(c, withFit); TrendModel.Apply(d, dampedOnly);
+                Check(c[0].Forecast != d[0].Forecast && c[0].Ahead[0] == d[0].Ahead[0], "Above 100 the fit is shown at 20 minutes; a fit without short horizons leaves 5/10/15 damped");
+                var shortModel = new FittedModel { Coefficients = LearnedEstimate.Reference.Coefficients, Low10 = LearnedEstimate.Reference.Low10, High90 = LearnedEstimate.Reference.High90,
+                    Short = new[] { new HorizonFit { Minutes = 5, Coefficients = new double[] { 10, 0, 0, 0, 0, 0, 0, 0 }, Low10 = new double[] { -5, -5, -5, -5 }, High90 = new double[] { 5, 5, 5, 5 } } } };
+                withFit.Model = shortModel;
+                var e = trace(new[] { 150, 150, 150, 150, 150, 150 }); TrendModel.Apply(e, withFit);
+                Check(Math.Abs(e[0].Ahead[0].Value - 160) < 0.01 && e[0].AheadLow[0] < 160 && Math.Abs(e[0].Ahead[1].Value - d[0].Ahead[1].Value) < 0.01, "A 5-minute fit is used at 5 minutes only");
+                Check(shortModel.ShortFor(5) != null && shortModel.ShortFor(10) == null && new HorizonFit { Minutes = 20, Coefficients = shortModel.Short[0].Coefficients, Low10 = shortModel.Short[0].Low10, High90 = shortModel.Short[0].High90 }.IsValid() == false, "Short fits are looked up by minutes and must be under 20");
+                string root = Path.Combine(Path.GetTempPath(), "n8-short-fit-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    FittedModelStore.Save(root, shortModel);
+                    var back = FittedModelStore.Load(root);
+                    Check(back != null && back.ShortFor(5) != null && back.ShortFor(5).Coefficients[0] == 10, "Short fits save and load back");
+                    File.WriteAllText(Path.Combine(root, FittedModelStore.FileName), new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(LearnedEstimate.Reference).Replace(",\"Short\":null", ""));
+                    var old = FittedModelStore.Load(root);
+                    Check(old != null && old.Short == null && old.ShortFor(5) == null, "A fit saved before 1.5.0 (no short fits) still loads");
+                }
+                finally { try { Directory.Delete(root, true); } catch (IOException) { } }
+                Func<bool, double, double?, bool, ModelFitter.Result> res = (usable, fitted, current, hasShort) => new ModelFitter.Result
+                { Usable = usable, CurrentMiss = current, Model = new FittedModel { FittedMiss = fitted, DampedMiss = 17, Short = hasShort ? shortModel.Short : null } };
+                Check(ModelFitter.Decide(res(true, 15.6, 15.5, true), LearnedEstimate.Reference) == ModelFitter.AutoAction.Use && ModelFitter.Decide(res(true, 15.8, 15.5, true), LearnedEstimate.Reference) == ModelFitter.AutoAction.Keep,
+                    "Automatic refit may replace a pre-1.5.0 fit with one that adds short horizons if at most 0.2 worse");
+                var fit = ModelFitter.Fit(Verification.Synthetic(21));
+                Check(fit.Model != null && (fit.Model.Short == null || fit.Model.Short.All(s => s.IsValid() && Reading.ShortHorizons.Contains(s.Minutes) && s.FittedMiss < s.DampedMiss)), "Fit keeps only short-horizon fits that beat the damped trend");
+            }
+            finally { LearnedEstimate.Current = saved; }
+
+            // Forecast log: new columns, old rows, header migration, arrival.
+            var row = new Reading { Mgdl = 100, Time = now, Forecast = 110, ForecastLow = 100, ForecastHigh = 120, Seen = now.AddSeconds(20), Ahead = new double?[] { 102, 105, 108 }, AheadLow = new double?[] { 98, 99, 100 }, AheadHigh = new double?[] { 106, 111, 116 } };
+            string line = ForecastLog.Row.Format(row, new InsulinStatus { Iob = 1.5, Fetched = now.AddMinutes(-3) }, now.AddMinutes(-40));
+            ForecastLog.Row parsed;
+            Check(line.Split(',').Length == ForecastLog.Columns && ForecastLog.Header.Split(',').Length == ForecastLog.Columns && ForecastLog.Row.TryParse(line, out parsed) &&
+                parsed.Seen == now.AddSeconds(20) && parsed.Ahead[3] == 105 && parsed.Iob == 1.5 && parsed.PumpData == now.AddMinutes(-40), "Forecast log row carries arrival, 5/10/15-minute estimates and IOB");
+            Check(ForecastLog.Row.TryParse("2026-12-01T10:00:00Z,120,125.0,110.0,140.0,130.0", out parsed) && parsed.Mgdl == 120 && parsed.Seen == null && parsed.Ahead == null, "Forecast log still reads rows written before 1.5.0");
+            Check(!ForecastLog.Row.TryParse("2026-12-01T10:00:00Z,120,125.0", out parsed), "Forecast log rejects short rows");
+            string logRoot = Path.Combine(Path.GetTempPath(), "n8-log-migrate-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(logRoot);
+                string path = Path.Combine(logRoot, ForecastLog.FileName);
+                File.WriteAllLines(path, new[] { ForecastLog.OldHeader, now.AddHours(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ") + ",120,125.0,110.0,140.0,130.0" });
+                var log = new ForecastLog(logRoot);
+                log.Record(row);
+                var lines = File.ReadAllLines(path);
+                Check(lines.Length == 3 && lines[0] == ForecastLog.Header && lines[1].Split(',').Length == 6 && lines[2].Split(',').Length == ForecastLog.Columns, "Old forecast log gets the new header and keeps its rows");
+            }
+            finally { try { Directory.Delete(logRoot, true); } catch (IOException) { } }
+            var arrivals = new List<string> { ForecastLog.Header };
+            int[] delays = { 10, 20, 30, 40, 400, 15, 25, 35, 45, 620 };
+            for (int i = 0; i < delays.Length; i++)
+                arrivals.Add(ForecastLog.Row.Format(new Reading { Mgdl = 100, Time = now.AddMinutes(5 * i), Seen = now.AddMinutes(5 * i).AddSeconds(delays[i]) }));
+            arrivals.Add("2026-12-01T10:00:00Z,120,125.0,110.0,140.0,130.0");
+            string arrival = ForecastLog.ArrivalReport(arrivals);
+            Check(arrival.Contains("(10 readings)") && arrival.Contains("median 35 s") && arrival.Contains("2 (20.0%) more than 5 minutes late"), "Arrival report: median delay and late readings");
+            Check(ForecastLog.ArrivalReport(null) == "" && ForecastLog.ArrivalReport(new[] { ForecastLog.OldHeader, "2026-12-01T10:00:00Z,120,,,," }) == "", "Arrival report is empty without arrival times");
+
+            // Evaluation harness.
+            var points = Evaluation.Points(Verification.Synthetic(21));
+            Check(points.Count > 5000 && points.All(p => p.Window[0].Time == p.T && p.Window.All(w => w.Time <= p.T)), "Evaluation inputs use only readings at or before each moment");
+            Evaluation.Predict(points, LearnedEstimate.Reference);
+            var scores = Evaluation.Scores(points);
+            bool sameN = true;
+            for (int h = 0; h < Evaluation.Horizons.Length; h++)
+            {
+                var ns = Enumerable.Range(0, Evaluation.ModelNames.Length).Select(m => scores[m, h].N).Where(n => n > 0).Distinct().ToList();
+                sameN &= ns.Count == 1 && ns[0] > 4000;
+            }
+            Check(sameN, "Evaluation scores every model on the same moments at each horizon");
+            var flatPoints = Evaluation.Points(Enumerable.Range(0, 300).Select(k => new Reading { Mgdl = 140, Time = now.AddMinutes(5 * k) }).ToList());
+            Check(flatPoints.Count > 0 && flatPoints.All(p => p.Ar2Mid.All(m => Math.Abs(m - 140) < 1e-9)), "AR2 keeps a flat 140 at 140");
+            string report = Evaluation.Report(Verification.Synthetic(21), null, null);
+            Check(Evaluation.Horizons.All(h => report.Contains("== " + h + " minutes ahead")) && report.Contains("no arrival times"), "Evaluation report covers 5, 10, 15 and 20 minutes");
+
+            // Metrics per horizon.
+            var state = new DisplayState { Reading = new Reading { Mgdl = 150, Time = now.AddMinutes(-1), Forecast = 160, ForecastLow = 140, ForecastHigh = 180, Ahead = new double?[] { 152, 155, 158 }, AheadLow = new double?[] { 145, 144, 143 }, AheadHigh = new double?[] { 159, 166, 173 } } };
+            string text = MetricsSnapshot.From(state, new Settings(), now).Render(now, "1.5.0.0");
+            Check(text.Contains("\nn8_estimate_mgdl{minutes=\"5\"} 152\n") && text.Contains("\nn8_estimate_low_mgdl{minutes=\"10\"} 144\n") && text.Contains("\nn8_estimate_high_mgdl{minutes=\"15\"} 173\n") &&
+                text.Contains("\nn8_estimate_mgdl{minutes=\"20\"} 160\n") && text.Contains("\nn8_estimate_20m_mgdl 160\n") && System.Text.RegularExpressions.Regex.Matches(text, "# TYPE n8_estimate_mgdl ").Count == 1, "Metrics: estimates at 5, 10, 15 and 20 minutes");
+        }
         private static void FitChecks(string folder)
         {
             var fit = ModelFitter.Fit(Synthetic(21));
@@ -123,6 +224,14 @@ namespace N8
                 Check(!File.ReadAllText(store.FilePath).Contains(header), "Credential absent from plaintext settings");
                 loaded.PollSeconds = 1; loaded.ScalePercent = 900; loaded.StaleMinutes = -1; loaded.Validate();
                 Check(loaded.PollSeconds == 120 && loaded.ScalePercent == 200 && loaded.StaleMinutes == 5, "Out-of-range settings clamped");
+                var horizonStore = new SettingsStore(Path.Combine(folder, "test-horizon"));
+                horizonStore.Save(new Settings { EstimateMinutes = 10 });
+                bool keeps10 = horizonStore.Load().EstimateMinutes == 10;
+                File.WriteAllText(horizonStore.FilePath, "{\"X\":5,\"Y\":5}", new System.Text.UTF8Encoding(false));
+                bool oldDefaults20 = horizonStore.Load().EstimateMinutes == 20;
+                var odd = new Settings { EstimateMinutes = 7 }; odd.Validate();
+                var zero = new Settings { EstimateMinutes = 0 }; zero.Validate();
+                Check(new Settings().EstimateMinutes == 20 && keeps10 && oldDefaults20 && odd.EstimateMinutes == 20 && zero.EstimateMinutes == 20, "Estimate horizon setting: default 20, saved choice kept, older or invalid settings fall back to 20");
                 var now = new DateTimeOffset(2026, 10, 15, 18, 0, 0, TimeSpan.Zero);
                 const long ms = 1792086900000; // 2026-10-15 17:55 UTC
                 string sample = "[{\"sgv\":142,\"date\":" + ms + ",\"direction\":\"Flat\",\"trend\":1,\"type\":\"sgv\",\"device\":\"gluroo\"}]";
@@ -162,6 +271,11 @@ namespace N8
                 Check(rising.Rate > 1.6 && rising.Rate < 2.2, "Filtered rate near 2 mg/dL/min");
                 Check(rising.ForecastText(true) != null && rising.DeltaText(true) == "+0.6" && rising.RangeText(true).Contains("–"), "Delta and range convert to mmol/L");
                 Check(System.Text.RegularExpressions.Regex.IsMatch(rising.EstimateText(false), @"\Aest\. ~\d+ \(\d+–\d+\) in 20m\z"), "Estimate shows the middle first, then the range");
+                double? m10, lo10, hi10;
+                Check(rising.EstimateAt(10, out m10, out lo10, out hi10) && m10 == rising.Ahead[1] && lo10 == rising.AheadLow[1] && hi10 == rising.AheadHigh[1] &&
+                    rising.EstimateText(false, 10) == "est. ~" + Math.Round(m10.Value) + " (" + Math.Round(lo10.Value) + "–" + Math.Round(hi10.Value) + ") in 10m" &&
+                    rising.EstimateText(false, 20) == rising.EstimateText(false), "Chosen horizon shows its own estimate and range, labelled");
+                Check(System.Text.RegularExpressions.Regex.IsMatch(rising.EstimateText(true, 5), @"\Aest\. ~\d+\.\d \(\d+\.\d–\d+\.\d\) in 5m\z") && rising.EstimateText(false, 7) == null, "Short horizon in mmol/L; unknown horizon shows nothing");
                 var falling = Reading.Parse(series(new[] { 60, 75, 90, 105, 120 }, 5), now);
                 Check(falling.DeltaText(false) == "-15" && falling.ForecastText(false) == "<40" && falling.RangeText(false).StartsWith("<40"), "Projection below CGM range shown as <40");
                 Check(falling.LowInMinutes == null, "No low notice once already below 70");
@@ -201,6 +315,7 @@ namespace N8
                 LearnedEstimate.Current = null;
                 Check(Reading.Parse(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now).Forecast > 259, "Without a fit, the shown estimate is the damped trend (the default for everyone)");
                 FitChecks(folder);
+                HorizonChecks(now);
                 var logLines = new List<string> { ForecastLog.Header };
                 for (int i = 0; i < 40; i++)
                 {
@@ -385,9 +500,12 @@ namespace N8
                 form.Controls.Add(box); form.CreateControl(); box.CreateControl();
                 using (var bitmap = new Bitmap(box.Width, box.Height)) { box.DrawToBitmap(bitmap, new Rectangle(0, 0, box.Width, box.Height)); bitmap.Save(Path.Combine(folder, "treatments-check-sample.png"), ImageFormat.Png); }
             }
-            var state = new DisplayState { Reading = new Reading { Mgdl = 112, Direction = "Flat", Time = now.AddMinutes(-2), Delta = -4, Forecast = 96, ForecastLow = 84, ForecastHigh = 108 }, Status = "Gluroo connected · click-through locked",
+            var state = new DisplayState { Reading = new Reading { Mgdl = 112, Direction = "Flat", Time = now.AddMinutes(-2), Delta = -4, Forecast = 96, ForecastLow = 84, ForecastHigh = 108,
+                Ahead = new double?[] { 108, 104, 100 }, AheadLow = new double?[] { 103, 96, 90 }, AheadHigh = new double?[] { 113, 112, 110 } }, Status = "Gluroo connected · click-through locked",
                 Insulin = new InsulinStatus { Iob = 1.35, Fetched = now }, PumpData = now.AddMinutes(-23) };
             SaveImage(folder, "overlay-current.png", new Settings(), state, now);
+            SaveImage(folder, "overlay-current-10m.png", new Settings { EstimateMinutes = 10 }, state, now);
+            SaveImage(folder, "overlay-current-mmol-5m.png", new Settings { Mmol = true, EstimateMinutes = 5 }, state, now);
             SaveImage(folder, "overlay-current-mmol.png", new Settings { Mmol = true }, state, now);
             state.PumpData = now.AddMinutes(-88);
             SaveImage(folder, "overlay-pump-late.png", new Settings(), state, now);

@@ -19,6 +19,8 @@ namespace N8
         public bool Demo, Offline, LowNotice;
         public int? Mgdl;
         public double? Delta, Estimate, EstimateLow, EstimateHigh, Iob;
+        /// <summary>5/10/15-minute estimates (Reading.ShortHorizons) and ranges; entries are null when unknown.</summary>
+        public double?[] Ahead = new double?[Reading.ShortHorizons.Length], AheadLow = new double?[Reading.ShortHorizons.Length], AheadHigh = new double?[Reading.ShortHorizons.Length];
         public string Direction;
         public DateTimeOffset? ReadingTime, PumpData;
         public bool PumpDataApprox;
@@ -38,6 +40,8 @@ namespace N8
                 {
                     s.Delta = r.Delta;
                     if (r.Forecast != null && r.ForecastLow != null && r.ForecastHigh != null) { s.Estimate = r.Forecast; s.EstimateLow = r.ForecastLow; s.EstimateHigh = r.ForecastHigh; }
+                    if (r.Ahead != null && r.AheadLow != null && r.AheadHigh != null)
+                        for (int i = 0; i < s.Ahead.Length && i < r.Ahead.Length; i++) { s.Ahead[i] = r.Ahead[i]; s.AheadLow[i] = r.AheadLow[i]; s.AheadHigh[i] = r.AheadHigh[i]; }
                     // Same condition as the overlay's "Below 70 possible" / "check finger stick" line.
                     s.LowNotice = !state.Error && (r.LowNow || r.LowInMinutes != null);
                 }
@@ -75,6 +79,23 @@ namespace N8
                 Gauge(b, "n8_estimate_20m_low_mgdl", "Low edge of the estimate's 80% range, mg/dL.", null, EstimateLow.Value);
                 Gauge(b, "n8_estimate_20m_high_mgdl", "High edge of the estimate's 80% range, mg/dL.", null, EstimateHigh.Value);
             }
+            // The same estimates at every horizon, one series per minutes label (20 repeats the series above).
+            var shown = Enumerable.Range(0, Ahead.Length).Where(i => Ahead[i] != null && AheadLow[i] != null && AheadHigh[i] != null).ToList();
+            if (shown.Count > 0 || Estimate != null)
+            {
+                Func<int, string> label = m => "{minutes=\"" + m + "\"}";
+                var mids = shown.Select(i => new KeyValuePair<string, double>(label(Reading.ShortHorizons[i]), Ahead[i].Value)).ToList();
+                var lows = shown.Select(i => new KeyValuePair<string, double>(label(Reading.ShortHorizons[i]), AheadLow[i].Value)).ToList();
+                var highs = shown.Select(i => new KeyValuePair<string, double>(label(Reading.ShortHorizons[i]), AheadHigh[i].Value)).ToList();
+                if (Estimate != null)
+                {
+                    string l = label(Reading.ForecastMinutes);
+                    mids.Add(new KeyValuePair<string, double>(l, Estimate.Value)); lows.Add(new KeyValuePair<string, double>(l, EstimateLow.Value)); highs.Add(new KeyValuePair<string, double>(l, EstimateHigh.Value));
+                }
+                Gauges(b, "n8_estimate_mgdl", "Overlay's estimate of glucose this many minutes after the newest reading, mg/dL.", mids);
+                Gauges(b, "n8_estimate_low_mgdl", "Low edge of the estimate's 80% range, mg/dL.", lows);
+                Gauges(b, "n8_estimate_high_mgdl", "High edge of the estimate's 80% range, mg/dL.", highs);
+            }
             if (Iob != null) Gauge(b, "n8_iob_units", "Insulin on board reported by the site, units.", null, Iob.Value);
             if (PumpData != null)
             {
@@ -103,6 +124,13 @@ namespace N8
             b.Append("# HELP ").Append(name).Append(' ').Append(help).Append('\n');
             b.Append("# TYPE ").Append(name).Append(" gauge\n");
             b.Append(name).Append(labels ?? "").Append(' ').Append(value.ToString("R", CultureInfo.InvariantCulture)).Append('\n');
+        }
+        private static void Gauges(StringBuilder b, string name, string help, List<KeyValuePair<string, double>> samples)
+        {
+            if (samples.Count == 0) return;
+            b.Append("# HELP ").Append(name).Append(' ').Append(help).Append('\n');
+            b.Append("# TYPE ").Append(name).Append(" gauge\n");
+            foreach (var s in samples) b.Append(name).Append(s.Key).Append(' ').Append(s.Value.ToString("R", CultureInfo.InvariantCulture)).Append('\n');
         }
     }
 

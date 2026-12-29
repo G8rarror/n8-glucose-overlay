@@ -28,6 +28,17 @@ namespace N8
         public double NoChangeMiss { get; set; }
         public int WeeksBetter { get; set; }
         public int InRangePercent { get; set; }
+        /// <summary>Optional 5/10/15-minute fits (from 1.5.0), each kept only if it beat the damped trend at its horizon. Fits saved by
+        /// older versions have none and show the damped trend at those horizons.</summary>
+        public HorizonFit[] Short { get; set; }
+
+        /// <summary>The valid fit for this many minutes ahead, or null.</summary>
+        public HorizonFit ShortFor(int minutes)
+        {
+            if (Short == null) return null;
+            foreach (var s in Short) if (s != null && s.Minutes == minutes && s.IsValid()) return s;
+            return null;
+        }
 
         [ScriptIgnore]
         public DateTimeOffset? Fitted
@@ -47,6 +58,23 @@ namespace N8
             for (int b = 0; b < 4; b++)
                 if (double.IsNaN(Low10[b]) || double.IsNaN(High90[b]) || Low10[b] > 0 || High90[b] < 0 || High90[b] - Low10[b] > 250) return false;
             return true;
+        }
+    }
+
+    /// <summary>A fit for a shorter horizon: same features and range shape as the 20-minute fit.</summary>
+    public sealed class HorizonFit
+    {
+        public int Minutes { get; set; }
+        public double[] Coefficients { get; set; }
+        public double[] Low10 { get; set; }
+        public double[] High90 { get; set; }
+        /// <summary>Average miss on weeks it was not fitted on, and the damped trend's at the same horizon.</summary>
+        public double FittedMiss { get; set; }
+        public double DampedMiss { get; set; }
+        public bool IsValid()
+        {
+            if (Minutes <= 0 || Minutes >= Reading.ForecastMinutes) return false;
+            return new FittedModel { Coefficients = Coefficients, Low10 = Low10, High90 = High90 }.IsValid();
         }
     }
 
@@ -89,13 +117,21 @@ namespace N8
         /// <summary>roughness: the filter's variance factor (1 = readings as smooth as expected); it widens the range as the damped trend's does.</summary>
         public static void Estimate(FittedModel model, List<Reading> window, double rate, double roughness, out double mid, out double low, out double high)
         {
+            Estimate(model.Coefficients, model.Low10, model.High90, window, rate, roughness, out mid, out low, out high);
+        }
+        public static void Estimate(HorizonFit fit, List<Reading> window, double rate, double roughness, out double mid, out double low, out double high)
+        {
+            Estimate(fit.Coefficients, fit.Low10, fit.High90, window, rate, roughness, out mid, out low, out high);
+        }
+        static void Estimate(double[] coefficients, double[] low10, double[] high90, List<Reading> window, double rate, double roughness, out double mid, out double low, out double high)
+        {
             var x = Features(window, rate);
             double change = 0;
-            for (int i = 0; i < FeatureCount; i++) change += model.Coefficients[i] * x[i];
+            for (int i = 0; i < FeatureCount; i++) change += coefficients[i] * x[i];
             mid = window[0].Mgdl + change;
             int b = Speed(rate);
             double widen = Math.Sqrt(Math.Max(1, roughness));
-            low = mid + model.Low10[b] * widen; high = mid + model.High90[b] * widen;
+            low = mid + low10[b] * widen; high = mid + high90[b] * widen;
         }
 
         /// <summary>Second derivative (mg/dL/min²) of a least-squares quadratic; 0 with under 4 readings or under 15 minutes.</summary>
@@ -156,7 +192,9 @@ namespace N8
         {
             if (r == null || r.Model == null) return AutoAction.Keep;
             bool hasCurrent = current != null && r.CurrentMiss != null;
-            if (r.Usable && (!hasCurrent || r.Model.FittedMiss <= r.CurrentMiss.Value)) return AutoAction.Use;
+            // A fit from before 1.5.0 has no 5/10/15-minute fits; a new one that adds them may be up to MinGain worse at 20 minutes.
+            double allowance = hasCurrent && current.Short == null && r.Model.Short != null ? MinGain : 0;
+            if (r.Usable && (!hasCurrent || r.Model.FittedMiss <= r.CurrentMiss.Value + allowance)) return AutoAction.Use;
             if (hasCurrent && r.CurrentMiss.Value > r.Model.DampedMiss) return AutoAction.Revert;
             return AutoAction.Keep;
         }
@@ -170,7 +208,7 @@ namespace N8
             return last == null || now - last.Value >= TimeSpan.FromDays(RefitDays);
         }
 
-        sealed class Sample { public DateTimeOffset T; public int G; public double V; public double[] X; public double Damped; public double Target; public int Fold; }
+        sealed class Sample { public DateTimeOffset T; public int G; public double V; public double[] X; public double Damped; public double Target; public int Fold; public double?[] ShortTarget; public double[] ShortDamped; }
 
         /// <summary>readings: any order; duplicates within 30 seconds are dropped.</summary>
         public static Result Fit(List<Reading> readings, FittedModel current = null)
@@ -195,8 +233,16 @@ namespace N8
                 if (newest.Forecast == null || newest.Rate == null) continue;
                 int? j = At(d, d[i].Time.AddMinutes(Reading.ForecastMinutes), i + 1);
                 if (j == null) continue;
+                var shortTarget = new double?[Reading.ShortHorizons.Length]; var shortDamped = new double[Reading.ShortHorizons.Length];
+                for (int h = 0; h < shortTarget.Length; h++)
+                {
+                    int? js = At(d, d[i].Time.AddMinutes(Reading.ShortHorizons[h]), i + 1);
+                    if (js != null) shortTarget[h] = d[js.Value].Mgdl;
+                    shortDamped[h] = newest.Ahead != null && newest.Ahead[h] != null ? newest.Ahead[h].Value : newest.Mgdl;
+                }
                 samples.Add(new Sample { T = d[i].Time, G = d[i].Mgdl, V = newest.Rate.Value, X = LearnedEstimate.Features(window, newest.Rate.Value), Damped = newest.Forecast.Value,
-                    Target = d[j.Value].Mgdl, Fold = span <= 0 ? 0 : Math.Min(Folds - 1, (int)((d[i].Time - d[0].Time).TotalDays / (span / Folds))) });
+                    Target = d[j.Value].Mgdl, Fold = span <= 0 ? 0 : Math.Min(Folds - 1, (int)((d[i].Time - d[0].Time).TotalDays / (span / Folds))),
+                    ShortTarget = shortTarget, ShortDamped = shortDamped });
             }
             result.Samples = samples.Count;
             for (int i = 1; i < d.Count; i++) if (d[i].Mgdl <= TrendModel.LowThreshold && d[i - 1].Mgdl > TrendModel.LowThreshold) result.Lows++;
@@ -237,6 +283,7 @@ namespace N8
             final.FittedMiss = Math.Round(fitted / Math.Max(1, count), 2); final.DampedMiss = Math.Round(dampedSum / Math.Max(1, count), 2);
             final.NoChangeMiss = Math.Round(none / Math.Max(1, count), 2); final.InRangePercent = 100 * inRange / Math.Max(1, count);
             result.Model = final;
+            final.Short = ShortFits(samples);
 
             string probe = Probe(final);
             if (!final.IsValid()) result.Reason = "The fit came out implausible (extreme or missing numbers).";
@@ -266,12 +313,47 @@ namespace N8
             return null;
         }
 
-        static FittedModel Train(List<Sample> samples)
+        /// <summary>
+        /// 5/10/15-minute fits, each scored like the 20-minute one (out of fold, against the damped trend at that horizon) and kept
+        /// only when it is better overall and in at least Folds - 1 blocks.
+        /// </summary>
+        static HorizonFit[] ShortFits(List<Sample> samples)
         {
-            var beta = FitL1(samples.Select(s => s.X).ToList(), samples.Select(s => s.Target - s.G).ToList());
+            var kept = new List<HorizonFit>();
+            for (int h = 0; h < Reading.ShortHorizons.Length; h++)
+            {
+                int hh = h;
+                var usable = samples.Where(s => s.ShortTarget != null && s.ShortTarget[hh] != null).ToList();
+                if (usable.Count < MinSamples) continue;
+                Func<Sample, double> target = s => s.ShortTarget[hh].Value;
+                double fitted = 0, damped = 0; int count = 0, better = 0;
+                for (int k = 0; k < Folds; k++)
+                {
+                    var train = usable.Where(s => s.Fold != k).ToList();
+                    var test = usable.Where(s => s.Fold == k).ToList();
+                    if (train.Count < 100 || test.Count == 0) continue;
+                    var model = Train(train, target);
+                    double f = 0, d = 0;
+                    foreach (var s in test) { f += Math.Abs(s.G + Dot(model.Coefficients, s.X) - target(s)); d += Math.Abs(s.ShortDamped[hh] - target(s)); }
+                    fitted += f; damped += d; count += test.Count;
+                    if (f < d) better++;
+                }
+                if (count == 0 || fitted >= damped || better < Folds - 1) continue;
+                var final = Train(usable, target);
+                var fit = new HorizonFit { Minutes = Reading.ShortHorizons[h], Coefficients = final.Coefficients, Low10 = final.Low10, High90 = final.High90,
+                    FittedMiss = Math.Round(fitted / count, 2), DampedMiss = Math.Round(damped / count, 2) };
+                if (fit.IsValid()) kept.Add(fit);
+            }
+            return kept.Count > 0 ? kept.ToArray() : null;
+        }
+
+        static FittedModel Train(List<Sample> samples) { return Train(samples, s => s.Target); }
+        static FittedModel Train(List<Sample> samples, Func<Sample, double> target)
+        {
+            var beta = FitL1(samples.Select(s => s.X).ToList(), samples.Select(s => target(s) - s.G).ToList());
             var res = Enumerable.Range(0, 4).Select(_ => new List<double>()).ToArray();
             var all = new List<double>();
-            foreach (var s in samples) { double r = s.Target - s.G - Dot(beta, s.X); res[LearnedEstimate.Speed(s.V)].Add(r); all.Add(r); }
+            foreach (var s in samples) { double r = target(s) - s.G - Dot(beta, s.X); res[LearnedEstimate.Speed(s.V)].Add(r); all.Add(r); }
             all.Sort();
             var low = new double[4]; var high = new double[4];
             for (int b = 0; b < 4; b++)
@@ -292,10 +374,10 @@ namespace N8
             return best < 0 ? (int?)null : best;
         }
 
-        static double Dot(double[] a, double[] b) { double t = 0; for (int i = 0; i < a.Length; i++) t += a[i] * b[i]; return t; }
+        internal static double Dot(double[] a, double[] b) { double t = 0; for (int i = 0; i < a.Length; i++) t += a[i] * b[i]; return t; }
 
         /// <summary>Least absolute deviations by reweighted least squares: fits the average miss directly and shrugs off sensor glitches.</summary>
-        static double[] FitL1(List<double[]> xs, List<double> ys)
+        internal static double[] FitL1(List<double[]> xs, List<double> ys)
         {
             int p = xs[0].Length; var w = Enumerable.Repeat(1.0, ys.Count).ToArray(); var beta = new double[p];
             for (int it = 0; it < 40; it++)
@@ -351,6 +433,8 @@ namespace N8
                 b.AppendLine("  Assume no change:         " + u(m.NoChangeMiss));
                 if (r.CurrentMiss != null) b.AppendLine("  Fit in use now:           " + u(r.CurrentMiss.Value));
                 b.AppendLine("Better than the damped trend in " + m.WeeksBetter + " of " + Folds + " weeks. The range held the later reading " + m.InRangePercent + "% of the time (aim: about 80%).");
+                if (m.Short != null && m.Short.Length > 0)
+                    b.AppendLine("Shorter estimates also fitted (they beat the damped trend at their horizon): " + string.Join(", ", m.Short.Select(s => s.Minutes + " min")) + ".");
             }
             b.AppendLine();
             b.AppendLine(r.Usable ? "This fit passed every check." : "Not offered: " + r.Reason);

@@ -8,7 +8,7 @@ namespace N8
     {
         private readonly OverlayApp app;
         private readonly TextBox server = new TextBox(), secret = new TextBox();
-        private readonly ComboBox credentialType = new ComboBox(), units = new ComboBox(), monitors = new ComboBox();
+        private readonly ComboBox credentialType = new ComboBox(), units = new ComboBox(), monitors = new ComboBox(), horizon = new ComboBox();
         private readonly NumericUpDown x = Number(-100000, 100000), y = Number(-100000, 100000), scale = Number(75, 200), opacity = Number(0, 95), stale = Number(5, 30), poll = Number(120, 900), metricsPort = Number(1024, 65535);
         private readonly CheckBox demo = new CheckBox(), locked = new CheckBox(), showSecret = new CheckBox(), metricsEnabled = new CheckBox();
         private readonly TextBox metricsAllow = new TextBox();
@@ -60,11 +60,16 @@ namespace N8
             AddNumber(appearance, "Size (%)", scale, 254, 24); AddNumber(appearance, "Panel opacity (%)", opacity, 254, 304);
             AddNumber(appearance, "Mark stale after (minutes)", stale, 327, 24); AddNumber(appearance, "Poll interval (seconds)", poll, 327, 304);
             units.DropDownStyle = ComboBoxStyle.DropDownList; units.Items.AddRange(new object[] { "mg/dL", "mmol/L" }); units.SetBounds(24, 425, 160, 30);
-            LabelAt(appearance, "Display units", 398, 24); appearance.Controls.Add(units);
-            locked.Text = "Lock position and pass clicks through"; locked.SetBounds(235, 425, 330, 30); appearance.Controls.Add(locked);
+            appearance.Controls.Add(new Label { Text = "Display units", Location = new Point(24, 398), Size = new Size(200, 24), ForeColor = Color.FromArgb(65, 85, 101) }); appearance.Controls.Add(units);
+            locked.Text = "Lock position and pass clicks through"; locked.SetBounds(24, 468, 400, 30); appearance.Controls.Add(locked);
+            appearance.Controls.Add(new Label { Text = "Estimate shown", Location = new Point(235, 398), Size = new Size(240, 24), ForeColor = Color.FromArgb(65, 85, 101) });
+            horizon.DropDownStyle = ComboBoxStyle.DropDownList; horizon.SetBounds(235, 425, 200, 30);
+            foreach (int minutes in Settings.EstimateChoices) horizon.Items.Add(minutes + " minutes ahead");
+            appearance.Controls.Add(horizon);
+            new ToolTip().SetToolTip(horizon, "Shorter is more accurate; 20 minutes gives more warning.\nLow and high notices are not affected by this choice.");
 
             Heading(metricsPage, "Prometheus metrics", 20);
-            LabelAt(metricsPage, "Serves the overlay's current values (glucose, trend, 20-minute estimate, IOB, pump data age, stale / offline / low notice) at GET /metrics for a Prometheus server on your network. No extra requests to Nightscout; credentials are never exposed.\n\nOnly the addresses listed below get an answer. Windows Firewall must also allow the port; see the README.", 58, 120);
+            LabelAt(metricsPage, "Serves the overlay's current values (glucose, trend, 5/10/15/20-minute estimates, IOB, pump data age, stale / offline / low notice) at GET /metrics for a Prometheus server on your network. No extra requests to Nightscout; credentials are never exposed.\n\nOnly the addresses listed below get an answer. Windows Firewall must also allow the port; see the README.", 58, 120);
             metricsEnabled.Text = "Serve /metrics for Prometheus"; metricsEnabled.SetBounds(24, 184, 400, 30); metricsPage.Controls.Add(metricsEnabled);
             AddNumber(metricsPage, "Port", metricsPort, 222, 24);
             LabelAt(metricsPage, "Allow only these IP addresses (comma-separated)", 295, 24);
@@ -74,7 +79,7 @@ namespace N8
             LabelAt(metricsPage, "Display only. Do not build alarms on these metrics; the CGM and its alerts remain the alarm.", 392, 48);
 
             Heading(about, "Small window. Clear context.", 20);
-            LabelAt(about, "Version 1.4.0 · Native Windows desktop app\n\nTray: settings, show / hide, move / lock, refresh, exit.\nDrag in move mode (corner grip resizes), then lock to restore click-through.\nPanel opacity 0% leaves only the text visible.\nPosition is kept within a connected display.\n\nWorks over desktop and borderless-windowed games.\nExclusive fullscreen and protected game surfaces may cover it.\n\nSecondary display only. Use your CGM or meter for treatment\ndecisions. This app supplies no alarms or dosing advice.\n\nWorks with Gluroo and Nightscout. Readings can be delayed.\nThe displayed time is the measurement time in your local zone.\nCredentials are encrypted with Windows DPAPI for your user.\nNo credentials are logged; readings stay on this PC unless you turn on Prometheus metrics.", 65, 345);
+            LabelAt(about, "Version 1.5.0 · Native Windows desktop app\n\nTray: settings, show / hide, move / lock, refresh, exit.\nDrag in move mode (corner grip resizes), then lock to restore click-through.\nPanel opacity 0% leaves only the text visible.\nPosition is kept within a connected display.\n\nWorks over desktop and borderless-windowed games.\nExclusive fullscreen and protected game surfaces may cover it.\n\nSecondary display only. Use your CGM or meter for treatment\ndecisions. This app supplies no alarms or dosing advice.\n\nWorks with Gluroo and Nightscout. Readings can be delayed.\nThe displayed time is the measurement time in your local zone.\nCredentials are encrypted with Windows DPAPI for your user.\nNo credentials are logged; readings stay on this PC unless you turn on Prometheus metrics.", 65, 345);
             var link = new LinkLabel { Text = "Nightscout security and access tokens", Location = new Point(24, 422), AutoSize = true };
             link.LinkClicked += delegate { System.Diagnostics.Process.Start("https://nightscout.github.io/nightscout/security/"); }; about.Controls.Add(link);
 
@@ -89,6 +94,7 @@ namespace N8
             server.Text = app.Config.Server ?? ""; x.Value = Clamp(app.Config.X, x); y.Value = Clamp(app.Config.Y, y);
             scale.Value = app.Config.ScalePercent; opacity.Value = app.Config.PanelOpacity; stale.Value = app.Config.StaleMinutes; poll.Value = app.Config.PollSeconds;
             units.SelectedIndex = app.Config.Mmol ? 1 : 0; locked.Checked = app.Config.Locked; demo.Checked = app.Demo;
+            horizon.SelectedIndex = Math.Max(0, Array.IndexOf(Settings.EstimateChoices, app.Config.EstimateMinutes));
             metricsEnabled.Checked = app.Config.MetricsEnabled; metricsPort.Value = Clamp(app.Config.MetricsPort, metricsPort); metricsAllow.Text = app.Config.MetricsAllowFrom ?? "";
             if (!app.Overlay.HotkeysAvailable) feedback.Text = "Global shortcuts are unavailable in this session. Use the tray controls.";
         }
@@ -107,6 +113,7 @@ namespace N8
                 if (!demo.Checked && !clearCredential && string.IsNullOrEmpty(next.ProtectedCredential)) throw new ArgumentException("Enter an API credential or turn on the offline demo.");
                 next.X = (int)x.Value; next.Y = (int)y.Value; next.ScalePercent = (int)scale.Value; next.PanelOpacity = (int)opacity.Value;
                 next.StaleMinutes = (int)stale.Value; next.PollSeconds = (int)poll.Value; next.Mmol = units.SelectedIndex == 1; next.Locked = locked.Checked;
+                next.EstimateMinutes = Settings.EstimateChoices[Math.Max(0, horizon.SelectedIndex)];
                 next.MetricsEnabled = metricsEnabled.Checked; next.MetricsPort = (int)metricsPort.Value; next.MetricsAllowFrom = metricsAllow.Text.Trim();
                 if (next.MetricsEnabled) next.MetricsAllowFrom = string.Join(", ", MetricsExporter.ParseAllowList(next.MetricsAllowFrom));
                 app.ApplySettings(next, demo.Checked);

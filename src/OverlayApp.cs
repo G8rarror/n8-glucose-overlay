@@ -29,12 +29,13 @@ namespace N8
         private CancellationTokenSource request = new CancellationTokenSource();
         private string header;
         private bool busy, exiting;
+        private DateTimeOffset previousPoll = DateTimeOffset.MinValue;
         private int generation, seconds;
         private DateTimeOffset demoTime = DateTimeOffset.MinValue;
         private readonly bool quiet;
         private readonly ForecastLog forecastLog;
         private readonly string root;
-        private readonly ToolStripMenuItem fitMenu, unfitMenu, autoFitMenu;
+        private readonly ToolStripMenuItem fitMenu, unfitMenu, autoFitMenu, horizonMenu;
         private bool fitting;
         private DateTimeOffset autoAttempt = DateTimeOffset.MinValue;
         /// <summary>
@@ -150,9 +151,19 @@ namespace N8
                 Overlay.Apply(Config); SavePosition();
             });
             menu.Items.Add("Refresh when allowed", null, async delegate { await TickAsync(); });
+            horizonMenu = new ToolStripMenuItem("Estimate shown");
+            foreach (int choice in Settings.EstimateChoices)
+            {
+                int minutes = choice;
+                horizonMenu.DropDownItems.Add(new ToolStripMenuItem(minutes + " minutes ahead", null, delegate
+                {
+                    Config.EstimateMinutes = minutes; SavePosition(); UpdateMenus(); Overlay.Render();
+                }) { Tag = minutes });
+            }
+            menu.Items.Add(horizonMenu);
             menu.Items.Add("Forecast accuracy…", null, delegate
             {
-                MessageBox.Show(forecastLog.Summarize(DateTimeOffset.UtcNow, 7).Report(Config.Mmol) + Environment.NewLine + EstimateSummary() + Environment.NewLine + Environment.NewLine + "Log: " + forecastLog.FilePath,
+                MessageBox.Show(forecastLog.Summarize(DateTimeOffset.UtcNow, 7).Report(Config.Mmol) + forecastLog.Arrival(DateTimeOffset.UtcNow, 7) + Environment.NewLine + EstimateSummary() + Environment.NewLine + Environment.NewLine + "Log: " + forecastLog.FilePath,
                     "N8 · Forecast accuracy", MessageBoxButtons.OK, MessageBoxIcon.Information);
             });
             fitMenu = new ToolStripMenuItem("Fit estimate to my data…", null, async delegate { await FitAsync(); }); menu.Items.Add(fitMenu);
@@ -254,8 +265,11 @@ namespace N8
                     Overlay.State.Status = "Connecting to " + Source + "…";
                     var reading = await client.FetchAsync(Config.Server, header, request.Token);
                     if (exiting || generation != currentGeneration) return;
+                    // Arrival time is only meaningful when this PC was already polling; after start-up or sleep it would measure the gap instead.
+                    if (reading != null && now - previousPoll <= TimeSpan.FromMinutes(10)) reading.Seen = DateTimeOffset.UtcNow;
+                    previousPoll = now;
                     policy.Success(); Overlay.State.Accept(reading, Source);
-                    if (reading != null && ReferenceEquals(Overlay.State.Reading, reading)) forecastLog.Record(reading);
+                    if (reading != null && ReferenceEquals(Overlay.State.Reading, reading)) forecastLog.Record(reading, Overlay.State.Insulin, Overlay.State.PumpData);
                     policy.Schedule(DateTimeOffset.UtcNow, Overlay.State.Reading == null ? (DateTimeOffset?)null : Overlay.State.Reading.Time, Config.PollSeconds);
                     await RefreshIobAsync(currentGeneration);
                 }
@@ -367,6 +381,7 @@ namespace N8
             fitMenu.Enabled = !fitting; fitMenu.Text = fitting ? "Fitting estimate…" : LearnedEstimate.Current == null ? "Fit estimate to my data…" : "Refit estimate to my data…";
             unfitMenu.Enabled = !fitting && LearnedEstimate.Current != null;
             autoFitMenu.Checked = Config.AutoRefit;
+            foreach (ToolStripMenuItem item in horizonMenu.DropDownItems) item.Checked = (int)item.Tag == Config.EstimateMinutes;
             lockMenu.Text = Config.Locked ? "Click-through locked    Ctrl+Alt+G" : "Move mode    Ctrl+Alt+G";
             visibility.Text = Overlay.Visible ? "Hide overlay    Ctrl+Alt+H" : "Show overlay    Ctrl+Alt+H";
         }

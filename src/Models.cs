@@ -29,13 +29,18 @@ namespace N8
         public string MetricsAllowFrom { get; set; }
         /// <summary>Refit the 20-minute estimate about monthly and switch only when the new fit passes every check. Off by default.</summary>
         public bool AutoRefit { get; set; }
+        /// <summary>Which estimate the overlay shows: 5, 10, 15 or 20 minutes ahead. Default 20.</summary>
+        public int EstimateMinutes { get; set; }
+        public static readonly int[] EstimateChoices = { 5, 10, 15, 20 };
         public Settings()
         {
             X = 40; Y = 40; ScalePercent = 100; PanelOpacity = 78;
-            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102;
+            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102; EstimateMinutes = 20;
         }
         public void Validate()
         {
+            // Settings saved before 1.5.0 have no EstimateMinutes (0); anything unexpected falls back to 20.
+            if (Array.IndexOf(EstimateChoices, EstimateMinutes) < 0) EstimateMinutes = Reading.ForecastMinutes;
             ScalePercent = Math.Max(75, Math.Min(200, ScalePercent));
             PanelOpacity = Math.Max(0, Math.Min(95, PanelOpacity));
             StaleMinutes = Math.Max(5, Math.Min(30, StaleMinutes));
@@ -150,6 +155,11 @@ namespace N8
         public int? LowInMinutes, HighInMinutes;
         /// <summary>CGM is low or near low and still falling: the real level may already be lower (sensor lag).</summary>
         public bool LowNow;
+        /// <summary>When this PC first received the reading (UTC); null for readings that did not come from a live poll.</summary>
+        public DateTimeOffset? Seen;
+        /// <summary>Shorter-horizon estimates, one per entry of ShortHorizons, with their 80% ranges. Null when there is no estimate.</summary>
+        public double?[] Ahead, AheadLow, AheadHigh;
+        public static readonly int[] ShortHorizons = { 5, 10, 15 };
         public const int ForecastMinutes = 20;
         public string Arrow { get { return TrendArrow(Direction); } }
         public static string TrendArrow(string direction)
@@ -176,29 +186,49 @@ namespace N8
             if (text == "-0" || text == "-0.0") text = text.Substring(1);
             return (text.StartsWith("-") ? "" : "+") + text;
         }
-        public string ForecastText(bool mmol)
+        public string ForecastText(bool mmol) { return ValueText(Forecast, mmol); }
+        private static string ValueText(double? value, bool mmol)
         {
-            if (Forecast == null) return null;
-            double f = Forecast.Value;
+            if (value == null) return null;
+            double f = value.Value;
             // CGM range is 40-400 mg/dL; never imply precision outside it.
             if (f < 40) return mmol ? "<2.2" : "<40";
             if (f > 400) return mmol ? ">22.2" : ">400";
             return mmol ? (f / 18.0182).ToString("0.0", CultureInfo.InvariantCulture) : Math.Round(f).ToString("0", CultureInfo.InvariantCulture);
         }
-        /// <summary>"est. ~178 (150–205) in 20m": the middle estimate first, then its range. Null when there is no estimate.</summary>
-        public string EstimateText(bool mmol)
+        /// <summary>The estimate and its 80% range the given minutes ahead (5, 10, 15 or 20); false when there is none.</summary>
+        public bool EstimateAt(int minutes, out double? middle, out double? low, out double? high)
         {
-            if (Forecast == null || ForecastLow == null || ForecastHigh == null) return Noisy ? "est. — noisy readings" : null;
-            string middle = ForecastText(mmol), tail = " in " + ForecastMinutes + "m";
+            middle = low = high = null;
+            if (minutes == ForecastMinutes) { middle = Forecast; low = ForecastLow; high = ForecastHigh; }
+            else
+            {
+                int i = Array.IndexOf(ShortHorizons, minutes);
+                if (i < 0) return false;
+                if (Ahead != null && i < Ahead.Length) middle = Ahead[i];
+                if (AheadLow != null && i < AheadLow.Length) low = AheadLow[i];
+                if (AheadHigh != null && i < AheadHigh.Length) high = AheadHigh[i];
+            }
+            return middle != null && low != null && high != null;
+        }
+        /// <summary>"est. ~178 (150–205) in 20m": the middle estimate first, then its range. Null when there is no estimate.</summary>
+        public string EstimateText(bool mmol) { return EstimateText(mmol, ForecastMinutes); }
+        /// <summary>The estimate text for the chosen horizon, labelled with it ("in 10m").</summary>
+        public string EstimateText(bool mmol, int minutes)
+        {
+            double? m, lo, hi;
+            if (!EstimateAt(minutes, out m, out lo, out hi)) return Noisy ? "est. — noisy readings" : null;
+            string middle = ValueText(m, mmol), tail = " in " + minutes + "m";
             // Outside the CGM's 40-400 range the middle is already "<40" or ">400"; a range adds nothing.
             if (middle.StartsWith("<") || middle.StartsWith(">")) return "est. " + middle + tail;
-            return "est. ~" + middle + " (" + RangeText(mmol) + ")" + tail;
+            return "est. ~" + middle + " (" + RangeText(lo, hi, mmol) + ")" + tail;
         }
         /// <summary>"150–175", clamped to the 40-400 CGM range. Null without a range.</summary>
-        public string RangeText(bool mmol)
+        public string RangeText(bool mmol) { return RangeText(ForecastLow, ForecastHigh, mmol); }
+        private static string RangeText(double? low, double? high, bool mmol)
         {
-            if (ForecastLow == null || ForecastHigh == null) return null;
-            double lo = ForecastLow.Value, hi = ForecastHigh.Value;
+            if (low == null || high == null) return null;
+            double lo = low.Value, hi = high.Value;
             if (hi < 40) return mmol ? "<2.2" : "<40";
             if (lo > 400) return mmol ? ">22.2" : ">400";
             Func<double, string> f = x => mmol ? (x / 18.0182).ToString("0.0", CultureInfo.InvariantCulture) : Math.Round(x).ToString("0", CultureInfo.InvariantCulture);

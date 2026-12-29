@@ -24,6 +24,11 @@ namespace N8
         public const int LowThreshold = 70, HighThreshold = 250, ThresholdHorizon = 30;
         /// <summary>CGM at or below this while falling: the real level may already be low (sensor lag), so ask for a finger stick.</summary>
         public const int CheckBelow = 85;
+        /// <summary>At or below this (now, or projected at the horizon) the damped trend is shown even when a fitted estimate is in use.</summary>
+        public const int NearLow = 100;
+        /// <summary>The damped range at 5/10/15 minutes is RangeZ times these: the 30- and 90-day evaluations needed about 0.75, 0.9 and 0.95
+        /// of the 20-minute z for the same coverage, so the shorter ranges are as honest as the 20-minute one.</summary>
+        public static readonly double[] ShortRangeScale = { 0.75, 0.9, 0.95 };
 
         /// <summary>Tuning; the backtest compares variants of these.</summary>
         public sealed class Options
@@ -59,11 +64,17 @@ namespace N8
             return o.DampPerMinute * (1 - Math.Pow(o.DampPerMinute, h)) / (1 - o.DampPerMinute);
         }
 
-        /// <summary>Fills the damped estimate fields on window[0]. window is newest first, contiguous, at least 3 readings.</summary>
-        public static void Apply(List<Reading> window, Options o = null)
+        /// <summary>The filter's view after the newest reading: level, rate, their covariance (already widened by roughness), and the roughness itself.</summary>
+        public sealed class State
+        {
+            public double Level, Rate, Pgg, Pgv, Pvv, Scale, Roughness;
+            public bool Noisy;
+        }
+
+        /// <summary>Runs the filter over window (newest first, contiguous, at least 3 readings).</summary>
+        public static State Filter(List<Reading> window, Options o = null)
         {
             o = o ?? Default;
-            var newest = window[0];
             var ordered = window.AsEnumerable().Reverse().ToList();
             // Start from the first two readings (level and rate), so a fast rise or fall is not mistaken for noise.
             double dt0 = (ordered[1].Time - ordered[0].Time).TotalMinutes, r = MeasurementVariance, q = o.AccelerationNoise;
@@ -84,21 +95,53 @@ namespace N8
                 g += kg * innovation; v += kv * innovation;
                 pvv -= kv * pgv; pgg *= 1 - kg; pgv *= 1 - kg;
             }
-            newest.Rate = v;
             // Rougher readings than the model expects widen the range rather than hide the estimate: scaling every variance
             // by the observed roughness leaves the estimate unchanged and only widens its uncertainty. Hide only when chaotic.
             double roughness = nis / updates;
-            if (roughness > NoisyLimit) { newest.Noisy = true; return; }
+            var state = new State { Rate = v, Roughness = roughness };
+            if (roughness > NoisyLimit) { state.Noisy = true; return state; }
             double scale = Math.Min(o.MaxScale, Math.Max(1, roughness));
-            pgg *= scale; pgv *= scale; pvv *= scale;
             // In a fast fall the sensor trails the blood; lean the level ahead by the lag allowance.
             if (o.LagMinutes > 0 && v <= o.LagFromRate) g += v * o.LagMinutes;
+            state.Level = g; state.Pgg = pgg * scale; state.Pgv = pgv * scale; state.Pvv = pvv * scale; state.Scale = scale;
+            return state;
+        }
+
+        /// <summary>Damped projection h minutes past the newest reading, and its standard deviation.</summary>
+        public static void Project(State s, double h, Options o, out double mean, out double sd)
+        {
+            Project(s.Level, s.Rate, s.Pgg, s.Pgv, s.Pvv, h, s.Scale, o ?? Default, out mean, out sd);
+        }
+
+        /// <summary>Fills the damped estimate fields on window[0]. window is newest first, contiguous, at least 3 readings.</summary>
+        public static void Apply(List<Reading> window, Options o = null)
+        {
+            o = o ?? Default;
+            var newest = window[0];
+            var st = Filter(window, o);
+            newest.Rate = st.Rate;
+            if (st.Noisy) { newest.Noisy = true; return; }
+            double g = st.Level, v = st.Rate, pgg = st.Pgg, pgv = st.Pgv, pvv = st.Pvv, scale = st.Scale;
             double mean, sd;
             Project(g, v, pgg, pgv, pvv, Reading.ForecastMinutes, scale, o, out mean, out sd);
             newest.Forecast = mean; newest.ForecastLow = mean - o.RangeZ * sd; newest.ForecastHigh = mean + o.RangeZ * sd;
-            // The fitted estimate leans toward 120, partly because lows get treated; when the damped trend projects a low, show the damped trend so the number never reads calmer than the low notice.
+            double damped20 = mean;
+            // The fitted estimate leans toward the middle (lows get treated, and treated lows bounce). Near a low, show the damped trend
+            // so the number never reads calmer than the low notice: below NearLow now or at that horizon, or a projected low at 20 minutes.
+            // In the evaluation this halved "lows missed" against the fitted estimate alone, for about 0.3 mg/dL more average miss.
             var fitted = o.Learned ? (o.Model ?? LearnedEstimate.Current) : null;
-            if (fitted != null && mean >= LowThreshold) { double mid, low, high; LearnedEstimate.Estimate(fitted, window, v, scale, out mid, out low, out high); newest.Forecast = mid; newest.ForecastLow = low; newest.ForecastHigh = high; }
+            if (fitted != null && damped20 >= LowThreshold && Math.Min(newest.Mgdl, damped20) > NearLow) { double mid, low, high; LearnedEstimate.Estimate(fitted, window, v, scale, out mid, out low, out high); newest.Forecast = mid; newest.ForecastLow = low; newest.ForecastHigh = high; }
+            int n = Reading.ShortHorizons.Length;
+            newest.Ahead = new double?[n]; newest.AheadLow = new double?[n]; newest.AheadHigh = new double?[n];
+            for (int i = 0; i < n; i++)
+            {
+                int minutes = Reading.ShortHorizons[i];
+                Project(g, v, pgg, pgv, pvv, minutes, scale, o, out mean, out sd);
+                double z = o.RangeZ * (i < ShortRangeScale.Length ? ShortRangeScale[i] : 1);
+                newest.Ahead[i] = mean; newest.AheadLow[i] = mean - z * sd; newest.AheadHigh[i] = mean + z * sd;
+                var fit = fitted == null ? null : fitted.ShortFor(minutes);
+                if (fit != null && damped20 >= LowThreshold && Math.Min(newest.Mgdl, mean) > NearLow) { double mid, low, high; LearnedEstimate.Estimate(fit, window, v, scale, out mid, out low, out high); newest.Ahead[i] = mid; newest.AheadLow[i] = low; newest.AheadHigh[i] = high; }
+            }
             if (!o.OriginalLowRule)
                 newest.LowNow = (newest.Mgdl <= LowThreshold && v <= 0) || (newest.Mgdl <= CheckBelow && v <= o.LowWarnRate);
             for (int h = 1; h <= ThresholdHorizon; h++)
@@ -125,7 +168,11 @@ namespace N8
     public sealed class ForecastLog
     {
         public const string FileName = "forecast-log.csv";
-        public const string Header = "time,mgdl,damped,low,high,linear";
+        /// <summary>Columns: reading, 20-minute estimate, when this PC first saw the reading, the 5/10/15-minute estimates with ranges,
+        /// and IOB with when it was fetched and the pump-data time known then. Rows written before 1.5.0 have only the first six.</summary>
+        public const string Header = "time,mgdl,damped,low,high,linear,seen,e5,e5lo,e5hi,e10,e10lo,e10hi,e15,e15lo,e15hi,iob,iobseen,pumpdata";
+        public const string OldHeader = "time,mgdl,damped,low,high,linear";
+        public const int OldColumns = 6, Columns = 19;
         public const int KeepDays = 30;
         public readonly string FilePath;
         private DateTimeOffset last = DateTimeOffset.MinValue;
@@ -136,15 +183,27 @@ namespace N8
             {
                 if (File.Exists(FilePath))
                 {
+                    MigrateHeader();
                     var tail = File.ReadLines(FilePath).LastOrDefault();
                     Row row;
                     if (tail != null && Row.TryParse(tail, out row)) last = row.Time;
                 }
             }
-            catch (IOException) { }
+            catch (Exception) { }
+        }
+        /// <summary>Old logs keep their rows; only the header line is replaced so the file describes its newest rows.</summary>
+        private void MigrateHeader()
+        {
+            string first = File.ReadLines(FilePath).FirstOrDefault();
+            if (first == null || first.TrimStart('\uFEFF') != OldHeader) return;
+            var lines = File.ReadAllLines(FilePath);
+            lines[0] = Header;
+            string temporary = FilePath + ".tmp";
+            File.WriteAllLines(temporary, lines, new UTF8Encoding(false));
+            File.Replace(temporary, FilePath, null);
         }
         /// <summary>Appends the reading once. Never throws; score-keeping must not disturb the display.</summary>
-        public bool Record(Reading r)
+        public bool Record(Reading r, InsulinStatus insulin = null, DateTimeOffset? pumpData = null)
         {
             // The file stores whole seconds; Gluroo times carry milliseconds.
             if (r == null || r.Time < last.AddSeconds(1)) return false;
@@ -152,8 +211,8 @@ namespace N8
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
                 bool fresh = !File.Exists(FilePath);
-                if (!fresh && new FileInfo(FilePath).Length > 2 * 1024 * 1024) { Trim(r.Time); fresh = !File.Exists(FilePath); }
-                File.AppendAllText(FilePath, (fresh ? Header + "\r\n" : "") + Row.Format(r) + "\r\n", new UTF8Encoding(false));
+                if (!fresh && new FileInfo(FilePath).Length > 4 * 1024 * 1024) { Trim(r.Time); fresh = !File.Exists(FilePath); }
+                File.AppendAllText(FilePath, (fresh ? Header + "\r\n" : "") + Row.Format(r, insulin, pumpData) + "\r\n", new UTF8Encoding(false));
                 last = r.Time;
                 return true;
             }
@@ -180,19 +239,41 @@ namespace N8
         public struct Row
         {
             public DateTimeOffset Time; public int Mgdl; public double? Damped, Low, High, Linear;
-            public static string Format(Reading r)
+            public DateTimeOffset? Seen, IobSeen, PumpData; public double? Iob;
+            /// <summary>5/10/15-minute estimate, low, high in that order (9 values); null for old rows.</summary>
+            public double?[] Ahead;
+            private static string Stamp(DateTimeOffset? t) { return t == null ? "" : t.Value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture); }
+            public static string Format(Reading r, InsulinStatus insulin = null, DateTimeOffset? pumpData = null)
             {
                 Func<double?, string> f = x => x == null ? "" : x.Value.ToString("0.0", CultureInfo.InvariantCulture);
-                return r.Time.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) + "," + r.Mgdl.ToString(CultureInfo.InvariantCulture) + "," +
-                    f(r.Forecast) + "," + f(r.ForecastLow) + "," + f(r.ForecastHigh) + "," + f(r.LinearForecast);
+                var b = new StringBuilder();
+                b.Append(Stamp(r.Time)).Append(',').Append(r.Mgdl.ToString(CultureInfo.InvariantCulture)).Append(',')
+                    .Append(f(r.Forecast)).Append(',').Append(f(r.ForecastLow)).Append(',').Append(f(r.ForecastHigh)).Append(',').Append(f(r.LinearForecast))
+                    .Append(',').Append(Stamp(r.Seen));
+                for (int i = 0; i < Reading.ShortHorizons.Length; i++)
+                {
+                    Func<double?[], double?> at = a => a != null && i < a.Length ? a[i] : null;
+                    b.Append(',').Append(f(at(r.Ahead))).Append(',').Append(f(at(r.AheadLow))).Append(',').Append(f(at(r.AheadHigh)));
+                }
+                b.Append(',').Append(insulin == null ? "" : insulin.Iob.ToString("0.00", CultureInfo.InvariantCulture))
+                    .Append(',').Append(insulin == null ? "" : Stamp(insulin.Fetched)).Append(',').Append(Stamp(pumpData));
+                return b.ToString();
             }
             public static bool TryParse(string line, out Row row)
             {
                 row = new Row();
+                if (line == null) return false;
                 var p = line.Split(',');
-                if (p.Length != 6 || !DateTimeOffset.TryParse(p[0], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out row.Time) ||
+                if ((p.Length != OldColumns && p.Length != Columns) || !DateTimeOffset.TryParse(p[0], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out row.Time) ||
                     !int.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out row.Mgdl)) return false;
                 row.Damped = Num(p[2]); row.Low = Num(p[3]); row.High = Num(p[4]); row.Linear = Num(p[5]);
+                if (p.Length == Columns)
+                {
+                    row.Seen = When(p[6]);
+                    row.Ahead = new double?[9];
+                    for (int i = 0; i < 9; i++) row.Ahead[i] = Num(p[7 + i]);
+                    row.Iob = Num(p[16]); row.IobSeen = When(p[17]); row.PumpData = When(p[18]);
+                }
                 return true;
             }
             private static double? Num(string s)
@@ -200,6 +281,36 @@ namespace N8
                 double d;
                 return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : (double?)null;
             }
+            private static DateTimeOffset? When(string s)
+            {
+                DateTimeOffset t;
+                return s.Length > 0 && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out t) ? t : (DateTimeOffset?)null;
+            }
+        }
+
+        /// <summary>How long after the sensor time each reading reached this PC, over the rows that recorded it. Empty when none did.</summary>
+        public static string ArrivalReport(IEnumerable<string> lines, DateTimeOffset? since = null)
+        {
+            if (lines == null) return "";
+            var delays = new List<double>();
+            foreach (var line in lines)
+            {
+                Row row;
+                if (!Row.TryParse(line, out row) || row.Seen == null || (since != null && row.Time < since.Value)) continue;
+                delays.Add((row.Seen.Value - row.Time).TotalSeconds);
+            }
+            if (delays.Count == 0) return "";
+            delays.Sort();
+            Func<double, double> q = f => delays[Math.Min(delays.Count - 1, (int)Math.Floor(f * delays.Count))];
+            int late = delays.Count(d => d > 300);
+            Func<double, string> secs = s => s < 120 ? Math.Round(s).ToString("0", CultureInfo.InvariantCulture) + " s" : (s / 60).ToString("0.0", CultureInfo.InvariantCulture) + " min";
+            return "Reading arrival (" + delays.Count + " readings): median " + secs(q(0.5)) + " after the sensor time, 90% within " + secs(q(0.9)) +
+                ", " + late + " (" + (100.0 * late / delays.Count).ToString("0.0", CultureInfo.InvariantCulture) + "%) more than 5 minutes late.\r\n";
+        }
+        public string Arrival(DateTimeOffset now, int days)
+        {
+            try { return File.Exists(FilePath) ? ArrivalReport(File.ReadAllLines(FilePath), now.AddDays(-days)) : ""; }
+            catch (IOException) { return ""; }
         }
 
         public sealed class Score
