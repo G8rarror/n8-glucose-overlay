@@ -39,7 +39,7 @@ class GlucoseWidget : AppWidgetProvider() {
             v.setTextColor(R.id.arrow, accent)
             val delta = if (r == null || stale) null else Format.delta(r, mmol)
             v.setTextViewText(R.id.delta, Format.unit(mmol) + (delta?.let { "   $it" } ?: ""))
-            val estimate = if (r == null || stale) null else Format.estimate(r, mmol)
+            val estimate = if (r == null || stale) null else Format.estimate(r, mmol, Store.estimateMinutes(c))
             v.setTextViewText(R.id.estimate, estimate ?: "")
             v.setTextViewText(R.id.iob, if (s.iobShowable(now)) "IOB " + Format.iob(s.iob!!) + " u" else "IOB —")
             v.setTextViewText(R.id.age, if (r == null) "No reading yet" else Format.age(now - r.time))

@@ -21,8 +21,8 @@ android {
         applicationId = "com.n8.glucose"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 6
+        versionName = "1.3.0"
     }
     signingConfigs {
         if (signing.getProperty("storeFile") != null) create("release") {

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -32,6 +33,8 @@ class Snapshot(
             r.delta?.let { put("delta", it) }; r.forecast?.let { put("forecast", it) }
             r.forecastLow?.let { put("lo", it) }; r.forecastHigh?.let { put("hi", it) }
             put("noisy", r.noisy); put("lowNow", r.lowNow); r.lowInMinutes?.let { put("lowIn", it) }; r.highInMinutes?.let { put("highIn", it) }
+            fun arr(a: Array<Double?>?) = a?.let { JSONArray().apply { it.forEach { x -> put(x ?: JSONObject.NULL) } } }
+            arr(r.ahead)?.let { put("ahead", it) }; arr(r.aheadLow)?.let { put("aheadLo", it) }; arr(r.aheadHigh)?.let { put("aheadHi", it) }
         }
         iob?.let { put("iob", it) }; put("iobTime", iobTime); put("status", status); put("error", error)
     }.toString()
@@ -57,6 +60,11 @@ object Store {
     }
     fun saveUnits(c: Context, mmol: Boolean) = prefs(c).edit().putBoolean("mmol", mmol).apply()
 
+    /** Which estimate the widget and notification show: 5, 10, 15 or 20 minutes ahead; anything else (or unset) is 20. */
+    fun estimateMinutes(c: Context) = validMinutes(prefs(c).getInt("estimateMinutes", Reading.FORECAST_MINUTES))
+    fun saveEstimateMinutes(c: Context, minutes: Int) = prefs(c).edit().putInt("estimateMinutes", validMinutes(minutes)).apply()
+    fun validMinutes(minutes: Int) = if (minutes in Reading.ESTIMATE_CHOICES) minutes else Reading.FORECAST_MINUTES
+
     /** The saved fit (numbers only, no readings), or null to show the damped trend. */
     fun fitted(c: Context): FittedModel? = FittedModel.fromJson(prefs(c).getString("fitted", null))
     fun saveFitted(c: Context, m: FittedModel?) = prefs(c).edit().apply { if (m == null) remove("fitted") else putString("fitted", m.toJson()) }.apply()
@@ -74,6 +82,8 @@ object Store {
                 if (o.has("delta")) delta = o.getDouble("delta"); if (o.has("forecast")) forecast = o.getDouble("forecast")
                 if (o.has("lo")) forecastLow = o.getDouble("lo"); if (o.has("hi")) forecastHigh = o.getDouble("hi")
                 noisy = o.optBoolean("noisy"); lowNow = o.optBoolean("lowNow"); if (o.has("lowIn")) lowInMinutes = o.getInt("lowIn"); if (o.has("highIn")) highInMinutes = o.getInt("highIn")
+                fun arr(k: String) = o.optJSONArray(k)?.let { a -> Array(a.length()) { i -> if (a.isNull(i)) null else a.getDouble(i) } }
+                ahead = arr("ahead"); aheadLow = arr("aheadLo"); aheadHigh = arr("aheadHi")
             } else null
             Snapshot(reading, if (o.has("iob")) o.getDouble("iob") else null, o.optLong("iobTime"), o.optString("status"), o.optBoolean("error"))
         } catch (e: Exception) { Snapshot() }

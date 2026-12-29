@@ -14,6 +14,8 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -21,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import java.util.concurrent.Executors
 
@@ -45,7 +48,7 @@ class MainActivity : Activity() {
             text = s; textSize = size; if (bold) setTypeface(typeface, Typeface.BOLD); setPadding(0, pad / 2, 0, pad / 4)
         }
         column.addView(text("N8 Glucose", 24f, true))
-        column.addView(text("A home-screen widget for glucose from Gluroo or any Nightscout site: reading, trend, a 20-minute estimate and insulin on board. Read-only: it never changes anything on the site and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
+        column.addView(text("A home-screen widget for glucose from Gluroo or any Nightscout site: reading, trend, a 5- to 20-minute estimate and insulin on board. Read-only: it never changes anything on the site and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
         column.addView(text("Nightscout or Gluroo URL", 14f, true))
         url = EditText(this).apply { hint = "https://your-id.ns.gluroo.com or https://yoursite.example.com"; inputType = InputType.TYPE_TEXT_VARIATION_URI; setSingleLine(); setText(Store.server(this@MainActivity) ?: "") }
         column.addView(url)
@@ -69,7 +72,21 @@ class MainActivity : Activity() {
         } })
         status = text("", 14f)
         column.addView(status)
-        column.addView(text("20-minute estimate", 14f, true))
+        column.addView(text("Estimate", 14f, true))
+        column.addView(text("How far ahead the widget and notification look. Shorter estimates miss by less; 20 minutes gives more warning. Low and high notices are not affected.", 13f))
+        val choices = Reading.ESTIMATE_CHOICES
+        column.addView(Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { "$it minutes ahead" })
+            setSelection(maxOf(0, choices.indexOf(Store.estimateMinutes(this@MainActivity))))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (choices[position] == Store.estimateMinutes(this@MainActivity)) return
+                    Store.saveEstimateMinutes(this@MainActivity, choices[position])
+                    GlucoseWidget.updateAll(this@MainActivity, Store.loadSnapshot(this@MainActivity))
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) { }
+            }
+        })
         fitState = text("", 13f)
         column.addView(fitState)
         fitButton = Button(this).apply { setOnClickListener { confirmFit() } }
@@ -174,7 +191,7 @@ class MainActivity : Activity() {
         val server = Store.server(this); val header = Store.header(this)
         if (server == null || header == null) { fitState.text = "Connect first, then fit."; return }
         AlertDialog.Builder(this).setTitle("Fit estimate")
-            .setMessage("N8 will download the last ${ModelFitter.FIT_DAYS} days of CGM readings from ${Gluroo.sourceName(server)} (one request, a few MB; use Wi-Fi if data is limited), fit the 20-minute estimate on this phone, and show how it scores on weeks it was not fitted on before you decide.\n\nNothing is uploaded and the readings are not kept. Low and high notices are not affected.")
+            .setMessage("N8 will download the last ${ModelFitter.FIT_DAYS} days of CGM readings from ${Gluroo.sourceName(server)} (one request, a few MB; use Wi-Fi if data is limited), fit the estimate on this phone (20 minutes, and 5/10/15 where a fit beats the built-in trend), and show how it scores on weeks it was not fitted on before you decide.\n\nNothing is uploaded and the readings are not kept. Low and high notices are not affected.")
             .setPositiveButton("Continue") { _, _ -> fit(server, header) }.setNegativeButton("Cancel", null).show()
     }
 

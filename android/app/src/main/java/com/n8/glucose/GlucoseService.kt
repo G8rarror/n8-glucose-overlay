@@ -166,7 +166,7 @@ class GlucoseService : Service() {
         val stale = now - r.time >= Snapshot.STALE_MS
         val title = Format.value(r.mgdl, mmol) + " " + Format.unit(mmol) + "  " + r.arrow + (if (stale) "" else Format.delta(r, mmol)?.let { "   $it" } ?: "") + (if (stale) "  · STALE" else "")
         val parts = ArrayList<String>()
-        if (!stale) (Format.threshold(r, mmol) ?: Format.estimate(r, mmol))?.let { parts.add(it) }
+        if (!stale) (Format.threshold(r, mmol) ?: Format.estimate(r, mmol, Store.estimateMinutes(this)))?.let { parts.add(it) }
         if (snapshot.iobShowable(now)) parts.add("IOB " + Format.iob(snapshot.iob!!) + "u")
         parts.add(Format.age(now - r.time))
         if (snapshot.error) parts.add(snapshot.status)

@@ -20,13 +20,12 @@ class FittedModel(
     val noChangeMiss: Double = 0.0,
     val weeksBetter: Int = 0,
     val inRangePercent: Int = 0,
+    /** 5/10/15-minute fits that beat the damped trend at their horizon; null for fits made before 1.3.0 (those horizons stay damped). */
+    val short: List<HorizonFit>? = null,
 ) {
-    fun isValid(): Boolean {
-        if (coefficients.size != LearnedEstimate.FEATURE_COUNT || low10.size != 4 || high90.size != 4) return false
-        if (coefficients.any { it.isNaN() || it.isInfinite() || abs(it) > 1000 }) return false
-        for (b in 0 until 4) if (low10[b].isNaN() || high90[b].isNaN() || low10[b] > 0 || high90[b] < 0 || high90[b] - low10[b] > 250) return false
-        return true
-    }
+    fun shortFor(minutes: Int): HorizonFit? = short?.firstOrNull { it.minutes == minutes && it.isValid() }
+
+    fun isValid(): Boolean = LearnedEstimate.validNumbers(coefficients, low10, high90)
 
     fun fittedMillis(): Long? = try { Instant.parse(fittedUtc).toEpochMilli() } catch (e: Exception) { null }
 
@@ -34,6 +33,7 @@ class FittedModel(
         put("coefficients", JSONArray(coefficients.toList())); put("low10", JSONArray(low10.toList())); put("high90", JSONArray(high90.toList()))
         put("fittedUtc", fittedUtc); put("days", days); put("samples", samples); put("fittedMiss", fittedMiss); put("dampedMiss", dampedMiss)
         put("noChangeMiss", noChangeMiss); put("weeksBetter", weeksBetter); put("inRangePercent", inRangePercent)
+        short?.let { list -> put("short", JSONArray().apply { list.forEach { put(it.toJsonObject()) } }) }
     }.toString()
 
     companion object {
@@ -42,9 +42,38 @@ class FittedModel(
             if (text == null) null else {
                 val o = JSONObject(text)
                 fun arr(k: String) = o.getJSONArray(k).let { a -> DoubleArray(a.length()) { a.getDouble(it) } }
+                val short = o.optJSONArray("short")?.let { a -> (0 until a.length()).mapNotNull { HorizonFit.fromJsonObject(a.optJSONObject(it)) }.ifEmpty { null } }
                 FittedModel(arr("coefficients"), arr("low10"), arr("high90"), o.optString("fittedUtc"), o.optDouble("days"), o.optInt("samples"),
-                    o.optDouble("fittedMiss"), o.optDouble("dampedMiss"), o.optDouble("noChangeMiss"), o.optInt("weeksBetter"), o.optInt("inRangePercent"))
+                    o.optDouble("fittedMiss"), o.optDouble("dampedMiss"), o.optDouble("noChangeMiss"), o.optInt("weeksBetter"), o.optInt("inRangePercent"), short)
                     .takeIf { it.isValid() }
+            }
+        } catch (e: Exception) { null }
+    }
+}
+
+/** A fit for a shorter horizon: same features and range shape as the 20-minute fit (HorizonFit in src/Learned.cs). */
+class HorizonFit(
+    val minutes: Int,
+    val coefficients: DoubleArray,
+    val low10: DoubleArray,
+    val high90: DoubleArray,
+    /** Average miss on weeks it was not fitted on, and the damped trend's at the same horizon. */
+    val fittedMiss: Double = 0.0,
+    val dampedMiss: Double = 0.0,
+) {
+    fun isValid() = minutes > 0 && minutes < Reading.FORECAST_MINUTES && LearnedEstimate.validNumbers(coefficients, low10, high90)
+
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("minutes", minutes); put("coefficients", JSONArray(coefficients.toList())); put("low10", JSONArray(low10.toList())); put("high90", JSONArray(high90.toList()))
+        put("fittedMiss", fittedMiss); put("dampedMiss", dampedMiss)
+    }
+
+    companion object {
+        /** null when damaged or implausible. */
+        fun fromJsonObject(o: JSONObject?): HorizonFit? = try {
+            if (o == null) null else {
+                fun arr(k: String) = o.getJSONArray(k).let { a -> DoubleArray(a.length()) { a.getDouble(it) } }
+                HorizonFit(o.getInt("minutes"), arr("coefficients"), arr("low10"), arr("high90"), o.optDouble("fittedMiss"), o.optDouble("dampedMiss")).takeIf { it.isValid() }
             }
         } catch (e: Exception) { null }
     }
@@ -72,7 +101,8 @@ object ModelFitter {
         val foldDamped = DoubleArray(FOLDS)
     }
 
-    private class Sample(val g: Int, val v: Double, val x: DoubleArray, val damped: Double, val target: Double, val fold: Int)
+    private class Sample(val g: Int, val v: Double, val x: DoubleArray, val damped: Double, val target: Double, val fold: Int,
+                         val shortTarget: Array<Double?>, val shortDamped: DoubleArray)
 
     /** readings: any order; duplicates within 30 seconds are dropped. */
     fun fit(readings: List<Reading>, nowMillis: Long = System.currentTimeMillis()): Result {
@@ -95,7 +125,13 @@ object ModelFitter {
             val rate = newest.rate ?: continue
             val j = at(d, d[i].time + Reading.FORECAST_MINUTES * 60_000L, i + 1) ?: continue
             val fold = if (span <= 0) 0 else minOf(FOLDS - 1, (((d[i].time - d[0].time) / 86_400_000.0) / (span / FOLDS)).toInt())
-            samples.add(Sample(d[i].mgdl, rate, LearnedEstimate.features(window, rate), forecast, d[j].mgdl.toDouble(), fold))
+            val n = Reading.SHORT_HORIZONS.size
+            val shortTarget = arrayOfNulls<Double>(n); val shortDamped = DoubleArray(n)
+            for (h in 0 until n) {
+                at(d, d[i].time + Reading.SHORT_HORIZONS[h] * 60_000L, i + 1)?.let { shortTarget[h] = d[it].mgdl.toDouble() }
+                shortDamped[h] = newest.ahead?.getOrNull(h) ?: newest.mgdl.toDouble()
+            }
+            samples.add(Sample(d[i].mgdl, rate, LearnedEstimate.features(window, rate), forecast, d[j].mgdl.toDouble(), fold, shortTarget, shortDamped))
         }
         result.samples = samples.size
         if (span < MIN_DAYS || samples.size < MIN_SAMPLES) {
@@ -126,7 +162,7 @@ object ModelFitter {
         val base = train(samples)
         val c = maxOf(1, count)
         val final = FittedModel(base.coefficients, base.low10, base.high90, Instant.ofEpochMilli(nowMillis / 1000 * 1000).toString(), round(span, 1), samples.size,
-            round(fitted / c, 2), round(dampedSum / c, 2), round(none / c, 2), better, 100 * inRange / c)
+            round(fitted / c, 2), round(dampedSum / c, 2), round(none / c, 2), better, 100 * inRange / c, shortFits(samples))
         result.model = final
         val probe = probe(final)
         when {
@@ -152,11 +188,40 @@ object ModelFitter {
         return null
     }
 
-    private fun train(samples: List<Sample>): FittedModel {
-        val beta = fitL1(samples.map { it.x }, samples.map { it.target - it.g })
+    /**
+     * 5/10/15-minute fits, each scored like the 20-minute one (out of fold, against the damped trend at that horizon) and kept
+     * only when better overall and in at least FOLDS - 1 blocks. Same as ShortFits in src/Learned.cs.
+     */
+    private fun shortFits(samples: List<Sample>): List<HorizonFit>? {
+        val kept = ArrayList<HorizonFit>()
+        for (h in Reading.SHORT_HORIZONS.indices) {
+            val usable = samples.filter { it.shortTarget[h] != null }
+            if (usable.size < MIN_SAMPLES) continue
+            val target = { s: Sample -> s.shortTarget[h]!! }
+            var fitted = 0.0; var damped = 0.0; var count = 0; var better = 0
+            for (k in 0 until FOLDS) {
+                val train = usable.filter { it.fold != k }
+                val test = usable.filter { it.fold == k }
+                if (train.size < 100 || test.isEmpty()) continue
+                val model = train(train, target)
+                var f = 0.0; var dd = 0.0
+                for (s in test) { f += abs(s.g + dot(model.coefficients, s.x) - target(s)); dd += abs(s.shortDamped[h] - target(s)) }
+                fitted += f; damped += dd; count += test.size
+                if (f < dd) better++
+            }
+            if (count == 0 || fitted >= damped || better < FOLDS - 1) continue
+            val final = train(usable, target)
+            val fit = HorizonFit(Reading.SHORT_HORIZONS[h], final.coefficients, final.low10, final.high90, round(fitted / count, 2), round(damped / count, 2))
+            if (fit.isValid()) kept.add(fit)
+        }
+        return kept.ifEmpty { null }
+    }
+
+    private fun train(samples: List<Sample>, target: (Sample) -> Double = { it.target }): FittedModel {
+        val beta = fitL1(samples.map { it.x }, samples.map { target(it) - it.g })
         val res = Array(4) { ArrayList<Double>() }
         val all = ArrayList<Double>()
-        for (s in samples) { val r = s.target - s.g - dot(beta, s.x); res[LearnedEstimate.speed(s.v)].add(r); all.add(r) }
+        for (s in samples) { val r = target(s) - s.g - dot(beta, s.x); res[LearnedEstimate.speed(s.v)].add(r); all.add(r) }
         all.sort()
         val low = DoubleArray(4); val high = DoubleArray(4)
         for (b in 0 until 4) {
@@ -226,6 +291,7 @@ object ModelFitter {
             b.append("• Damped trend (built in): ${u(m.dampedMiss)}\n")
             b.append("• Assume no change: ${u(m.noChangeMiss)}\n")
             b.append("Better than the damped trend in ${m.weeksBetter} of $FOLDS weeks. The range held the later reading ${m.inRangePercent}% of the time (aim: about 80%).\n")
+            m.short?.let { list -> b.append("Shorter estimates also fitted (they beat the damped trend at their horizon): ${list.joinToString(", ") { "${it.minutes} min" }}.\n") }
         }
         b.append("\n").append(if (r.usable) "This fit passed every check." else "Not offered: ${r.reason}").append("\n")
         b.append("Low and high notices are unchanged; they always use the damped trend.")

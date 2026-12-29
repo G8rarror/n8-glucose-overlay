@@ -100,11 +100,63 @@ class TrendTest {
         // Exact values from the Windows build (src/Learned.cs), so both apps show the same numbers.
         for ((values, expected) in listOf(
             intArrayOf(130, 120, 110, 100, 90, 80) to doubleArrayOf(149.8555, 112.6555, 194.1555),
-            intArrayOf(150, 147, 141, 138, 132, 128) to doubleArrayOf(157.1835, 137.5835, 183.0835),
-            intArrayOf(96, 101, 108, 112, 118, 121) to doubleArrayOf(91.9583, 69.1583, 127.1583))) {
+            intArrayOf(150, 147, 141, 138, 132, 128) to doubleArrayOf(157.1835, 137.5835, 183.0835))) {
             val r = Reading.parse(series(values, 5), now)!!
             assertEquals(expected[0], r.forecast!!, 1e-3); assertEquals(expected[1], r.forecastLow!!, 1e-3); assertEquals(expected[2], r.forecastHigh!!, 1e-3)
         }
+        // At 96 (100 or below) the near-low rule shows the damped trend, as on the PC.
+        val near = Reading.parse(series(intArrayOf(96, 101, 108, 112, 118, 121), 5), now)!!
+        LearnedEstimate.current = null
+        val nearDamped = Reading.parse(series(intArrayOf(96, 101, 108, 112, 118, 121), 5), now)!!
+        assertEquals(nearDamped.forecast!!, near.forecast!!, 0.0); assertEquals(nearDamped.forecastLow!!, near.forecastLow!!, 0.0)
+    }
+
+    private fun trace(vararg values: Int) = values.mapIndexed { k, v -> Reading(v, now - 300_000L * k, null) }
+
+    /** Mirrors HorizonChecks in src/Verification.cs. */
+    @Test fun shortHorizons() {
+        val flat = trace(120, 120, 120, 120, 120, 120); TrendModel.apply(flat, null)
+        val r = flat[0]
+        assertTrue(r.ahead!!.all { it != null && kotlin.math.abs(it - 120) < 2 })
+        val w = DoubleArray(3) { r.aheadHigh!![it]!! - r.aheadLow!![it]!! }
+        assertTrue(w[0] < w[1] && w[1] < w[2] && w[2] < r.forecastHigh!! - r.forecastLow!!)
+        val fall = trace(150, 156, 162, 168, 174, 180); TrendModel.apply(fall, null)
+        val a = fall[0].ahead!!
+        assertTrue(a[0]!! < 150 && a[0]!! > a[1]!! && a[1]!! > a[2]!! && a[2]!! > fall[0].forecast!!)
+
+        val near1 = trace(95, 95, 95, 95, 95, 95); val near2 = trace(95, 95, 95, 95, 95, 95)
+        TrendModel.apply(near1, LearnedEstimate.REFERENCE); TrendModel.apply(near2, null)
+        assertEquals(near2[0].forecast!!, near1[0].forecast!!, 0.0); assertEquals(near2[0].forecastLow!!, near1[0].forecastLow!!, 0.0)
+        val c = trace(150, 150, 150, 150, 150, 150); val d = trace(150, 150, 150, 150, 150, 150)
+        TrendModel.apply(c, LearnedEstimate.REFERENCE); TrendModel.apply(d, null)
+        assertTrue(c[0].forecast != d[0].forecast && c[0].ahead!![0] == d[0].ahead!![0])
+
+        val ref = LearnedEstimate.REFERENCE
+        val five = HorizonFit(5, doubleArrayOf(10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), doubleArrayOf(-5.0, -5.0, -5.0, -5.0), doubleArrayOf(5.0, 5.0, 5.0, 5.0))
+        val shortModel = FittedModel(ref.coefficients, ref.low10, ref.high90, short = listOf(five))
+        val e = trace(150, 150, 150, 150, 150, 150); TrendModel.apply(e, shortModel)
+        assertEquals(160.0, e[0].ahead!![0]!!, 0.01); assertTrue(e[0].aheadLow!![0]!! < 160)
+        assertEquals(d[0].ahead!![1]!!, e[0].ahead!![1]!!, 0.01)
+        assertNotNull(shortModel.shortFor(5)); assertNull(shortModel.shortFor(10))
+        assertTrue(!HorizonFit(20, five.coefficients, five.low10, five.high90).isValid())
+
+        val back = FittedModel.fromJson(shortModel.toJson())!!
+        assertEquals(10.0, back.shortFor(5)!!.coefficients[0], 0.0)
+        val old = FittedModel.fromJson(ref.toJson())!!
+        assertTrue(old.short == null && old.shortFor(5) == null)
+
+        val fit = ModelFitter.fit(synthetic(21)).model!!
+        assertTrue(fit.short == null || fit.short!!.all { it.isValid() && it.minutes in Reading.SHORT_HORIZONS && it.fittedMiss < it.dampedMiss })
+    }
+
+    @Test fun horizonText() {
+        val r = parse(130, 120, 110, 100, 90, 80)
+        val (m, lo, hi) = r.estimateAt(10)!!
+        assertEquals("est. ~${Math.round(m!!)} (${Math.round(lo!!)}–${Math.round(hi!!)}) in 10m", Format.estimate(r, false, 10))
+        assertEquals(Format.estimate(r, false), Format.estimate(r, false, 20))
+        assertTrue(Regex("^est\\. ~\\d+\\.\\d \\(\\d+\\.\\d–\\d+\\.\\d\\) in 5m$").matches(Format.estimate(r, true, 5)!!))
+        assertNull(Format.estimate(r, false, 7))
+        assertEquals(20, Store.validMinutes(0)); assertEquals(20, Store.validMinutes(7)); assertEquals(10, Store.validMinutes(10))
     }
 
     @Test fun thresholds() {

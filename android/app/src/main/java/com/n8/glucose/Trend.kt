@@ -20,6 +20,18 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
     var highInMinutes: Int? = null
     /** CGM low or near low and still falling: the real level may already be lower (sensor lag). */
     var lowNow = false
+    /** Estimates and 80% ranges at SHORT_HORIZONS (5/10/15 minutes), same index; null when there is no estimate. */
+    var ahead: Array<Double?>? = null
+    var aheadLow: Array<Double?>? = null
+    var aheadHigh: Array<Double?>? = null
+
+    /** Middle, low and high at the given horizon: 20 is the main estimate, 5/10/15 the shorter ones; null for any other horizon. */
+    fun estimateAt(minutes: Int): Triple<Double?, Double?, Double?>? {
+        if (minutes == FORECAST_MINUTES) return Triple(forecast, forecastLow, forecastHigh)
+        val i = SHORT_HORIZONS.indexOf(minutes)
+        if (i < 0) return null
+        return Triple(ahead?.getOrNull(i), aheadLow?.getOrNull(i), aheadHigh?.getOrNull(i))
+    }
 
     val arrow: String get() = when (direction) {
         "DoubleUp" -> "↑↑"; "SingleUp" -> "↑"; "FortyFiveUp" -> "↗"; "Flat" -> "→"
@@ -28,6 +40,9 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
 
     companion object {
         const val FORECAST_MINUTES = 20
+        val SHORT_HORIZONS = intArrayOf(5, 10, 15)
+        /** Horizons the widget can show; the default is FORECAST_MINUTES. */
+        val ESTIMATE_CHOICES = intArrayOf(5, 10, 15, 20)
         private val TREND_NAMES = arrayOf("None", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown", "NotComputable", "OutOfRange")
 
         /** Parses Nightscout entries (any order); returns the newest reading, analysed, or null for an empty array. */
@@ -125,6 +140,10 @@ object TrendModel {
     const val RANGE_Z = 1.8
     const val LOW_EDGE_Z = 0.0
     const val CHECK_BELOW = 85
+    /** At or below this (now, or projected at the horizon) the damped trend is shown even when a fitted estimate is in use. */
+    const val NEAR_LOW = 100
+    /** The damped range at 5/10/15 minutes is RANGE_Z times these (same coverage as the 20-minute range in the PC evaluations). */
+    val SHORT_RANGE_SCALE = doubleArrayOf(0.75, 0.9, 0.95)
 
     fun effectiveMinutes(h: Double) = DAMP_PER_MINUTE * (1 - DAMP_PER_MINUTE.pow(h)) / (1 - DAMP_PER_MINUTE)
 
@@ -166,12 +185,28 @@ object TrendModel {
         }
         val (mean, sd) = project(Reading.FORECAST_MINUTES.toDouble())
         newest.forecast = mean; newest.forecastLow = mean - RANGE_Z * sd; newest.forecastHigh = mean + RANGE_Z * sd
-        // A fitted estimate leans toward the person's usual level, partly because lows get treated; when the damped trend
-        // projects a low, keep the damped trend so the number never reads calmer than the low notice.
-        if (model != null && mean >= LOW_THRESHOLD) {
+        val damped20 = mean
+        // A fitted estimate leans toward the person's usual level, partly because lows get treated. Near a low (at or below
+        // NEAR_LOW now or at that horizon, or a projected low at 20 minutes) keep the damped trend, so the number never reads
+        // calmer than the low notice. Same rule as src/Forecast.cs.
+        if (model != null && damped20 >= LOW_THRESHOLD && minOf(newest.mgdl.toDouble(), damped20) > NEAR_LOW) {
             val (mid, low, high) = LearnedEstimate.estimate(model, window, v, scale)
             newest.forecast = mid; newest.forecastLow = low; newest.forecastHigh = high
         }
+        val n = Reading.SHORT_HORIZONS.size
+        val ahead = arrayOfNulls<Double>(n); val aheadLow = arrayOfNulls<Double>(n); val aheadHigh = arrayOfNulls<Double>(n)
+        for (i in 0 until n) {
+            val minutes = Reading.SHORT_HORIZONS[i]
+            val (m, s) = project(minutes.toDouble())
+            val z = RANGE_Z * (if (i < SHORT_RANGE_SCALE.size) SHORT_RANGE_SCALE[i] else 1.0)
+            ahead[i] = m; aheadLow[i] = m - z * s; aheadHigh[i] = m + z * s
+            val fit = model?.shortFor(minutes)
+            if (fit != null && damped20 >= LOW_THRESHOLD && minOf(newest.mgdl.toDouble(), m) > NEAR_LOW) {
+                val (mid, low, high) = LearnedEstimate.estimate(fit, window, v, scale)
+                ahead[i] = mid; aheadLow[i] = low; aheadHigh[i] = high
+            }
+        }
+        newest.ahead = ahead; newest.aheadLow = aheadLow; newest.aheadHigh = aheadHigh
         newest.lowNow = (newest.mgdl <= LOW_THRESHOLD && v <= 0) || (newest.mgdl <= CHECK_BELOW && v <= LOW_WARN_RATE)
         for (h in 1..THRESHOLD_HORIZON) {
             val (m, s) = project(h.toDouble())
@@ -188,6 +223,14 @@ object TrendModel {
  */
 object LearnedEstimate {
     const val FEATURE_COUNT = 8
+
+    /** Shared plausibility check for the 20-minute fit and the shorter ones (FittedModel.IsValid on the PC). */
+    fun validNumbers(coefficients: DoubleArray, low10: DoubleArray, high90: DoubleArray): Boolean {
+        if (coefficients.size != FEATURE_COUNT || low10.size != 4 || high90.size != 4) return false
+        if (coefficients.any { it.isNaN() || it.isInfinite() || kotlin.math.abs(it) > 1000 }) return false
+        for (b in 0 until 4) if (low10[b].isNaN() || high90[b].isNaN() || low10[b] > 0 || high90[b] < 0 || high90[b] - low10[b] > 250) return false
+        return true
+    }
 
     /** The fitted model in use, or null to show the damped trend (the default for everyone until they fit one). */
     @Volatile var current: FittedModel? = null
@@ -209,14 +252,19 @@ object LearnedEstimate {
     fun speed(rate: Double): Int { val a = kotlin.math.abs(rate); return if (a < 0.5) 0 else if (a < 1) 1 else if (a < 2) 2 else 3 }
 
     /** roughness widens the range as the damped trend's does. */
-    fun estimate(model: FittedModel, window: List<Reading>, rate: Double, roughness: Double): Triple<Double, Double, Double> {
+    fun estimate(model: FittedModel, window: List<Reading>, rate: Double, roughness: Double) =
+        estimate(model.coefficients, model.low10, model.high90, window, rate, roughness)
+    fun estimate(fit: HorizonFit, window: List<Reading>, rate: Double, roughness: Double) =
+        estimate(fit.coefficients, fit.low10, fit.high90, window, rate, roughness)
+
+    private fun estimate(coefficients: DoubleArray, low10: DoubleArray, high90: DoubleArray, window: List<Reading>, rate: Double, roughness: Double): Triple<Double, Double, Double> {
         val x = features(window, rate)
         var change = 0.0
-        for (i in 0 until FEATURE_COUNT) change += model.coefficients[i] * x[i]
+        for (i in 0 until FEATURE_COUNT) change += coefficients[i] * x[i]
         val mid = window[0].mgdl + change
         val b = speed(rate)
         val widen = sqrt(maxOf(1.0, roughness))
-        return Triple(mid, mid + model.low10[b] * widen, mid + model.high90[b] * widen)
+        return Triple(mid, mid + low10[b] * widen, mid + high90[b] * widen)
     }
 
     /** Second derivative (mg/dL/min²) of a least-squares quadratic; 0 with under 4 readings or under 15 minutes. */
@@ -255,16 +303,18 @@ object Format {
         return (if (text.startsWith("-")) "" else "+") + text + " / 5m"
     }
 
-    fun estimate(r: Reading, mmol: Boolean): String? {
-        val lo = r.forecastLow; val hi = r.forecastHigh
-        if (lo == null || hi == null) return if (r.noisy) "est. — noisy readings" else null
+    /** The estimate at the chosen horizon (5/10/15/20 minutes), labelled; null for an unknown horizon. */
+    fun estimate(r: Reading, mmol: Boolean, minutes: Int = Reading.FORECAST_MINUTES): String? {
+        if (r.noisy) return "est. — noisy readings"
+        val (m, lo, hi) = r.estimateAt(minutes) ?: return null
+        if (m == null || lo == null || hi == null) return null
         val range = when {
             hi < 40 -> if (mmol) "<2.2" else "<40"
             lo > 400 -> if (mmol) ">22.2" else ">400"
             else -> (if (lo < 40) "<" + num(40.0, mmol) else num(lo, mmol)) + "–" + (if (hi > 400) ">" + num(400.0, mmol) else num(hi, mmol))
         }
-        val tail = " in ${Reading.FORECAST_MINUTES}m"
-        val mid = r.forecast!!
+        val tail = " in ${minutes}m"
+        val mid: Double = m
         // Outside the CGM's 40-400 range the middle says it all; otherwise middle first, then the range.
         if (mid < 40) return "est. " + (if (mmol) "<2.2" else "<40") + tail
         if (mid > 400) return "est. " + (if (mmol) ">22.2" else ">400") + tail
