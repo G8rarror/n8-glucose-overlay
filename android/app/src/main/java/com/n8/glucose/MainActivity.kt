@@ -32,6 +32,12 @@ class MainActivity : Activity() {
     private lateinit var url: EditText
     private lateinit var token: EditText
     private lateinit var kind: RadioGroup
+    private lateinit var source: Spinner
+    private lateinit var sourceHelp: TextView
+    private lateinit var urlLabel: TextView
+    private lateinit var credentialLabel: TextView
+    private var shownShare: Boolean? = null
+    private var otherText = ""
     private lateinit var mmol: CheckBox
     private lateinit var status: TextView
     private lateinit var fitState: TextView
@@ -48,11 +54,24 @@ class MainActivity : Activity() {
             text = s; textSize = size; if (bold) setTypeface(typeface, Typeface.BOLD); setPadding(0, pad / 2, 0, pad / 4)
         }
         column.addView(text("N8 Glucose", 24f, true))
-        column.addView(text("A home-screen widget for glucose from Gluroo or any Nightscout site: reading, trend, a 5- to 20-minute estimate and insulin on board. Read-only: it never changes anything on the site and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
-        column.addView(text("Nightscout or Gluroo URL", 14f, true))
-        url = EditText(this).apply { hint = "https://your-id.ns.gluroo.com or https://yoursite.example.com"; inputType = InputType.TYPE_TEXT_VARIATION_URI; setSingleLine(); setText(Store.server(this@MainActivity) ?: "") }
+        column.addView(text("A home-screen widget for glucose from Gluroo, any Nightscout site, or Dexcom Share: reading, trend, a 5- to 20-minute estimate and (from Nightscout sites) insulin on board. Read-only: it never changes anything at the source and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
+        column.addView(text("Data source", 14f, true))
+        val sources = listOf("Gluroo or Nightscout", "Dexcom Share · United States", "Dexcom Share · outside the US", "Dexcom Share · Japan")
+        val saved = Store.server(this)
+        source = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, sources)
+            setSelection(if (Share.isShare(saved)) Share.REGIONS.indexOf(Share.region(saved!!)) + 1 else 0)
+        }
+        column.addView(source)
+        sourceHelp = text("", 13f)
+        column.addView(sourceHelp)
+        urlLabel = text("Nightscout or Gluroo URL", 14f, true)
+        column.addView(urlLabel)
+        val savedHeader = Store.header(this)
+        url = EditText(this).apply { setSingleLine(); setText(if (Share.isShare(saved)) savedHeader?.let { h -> try { Share.login(h).first } catch (e: Exception) { null } } ?: "" else saved ?: "") }
         column.addView(url)
-        column.addView(text("Credential", 14f, true))
+        credentialLabel = text("Credential", 14f, true)
+        column.addView(credentialLabel)
         kind = RadioGroup(this).apply {
             addView(RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "API secret (Gluroo, or a Nightscout site's API_SECRET)"; isChecked = true })
             addView(RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "API secret header (40 characters, already hashed)" })
@@ -64,6 +83,11 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; setSingleLine()
         }
         column.addView(token)
+        source.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { showSource() }
+            override fun onNothingSelected(parent: AdapterView<*>?) { }
+        }
+        showSource()
         mmol = CheckBox(this).apply { text = "Show mmol/L"; isChecked = Store.mmol(this@MainActivity) }
         column.addView(mmol)
         column.addView(Button(this).apply { text = "Save and start"; setOnClickListener { saveAndStart() } })
@@ -141,9 +165,27 @@ class MainActivity : Activity() {
         unfitButton.isEnabled = !fitting && m != null
     }
 
+    private fun isShareSelected() = source.selectedItemPosition > 0
+
+    /** Switches the fields between a Nightscout address and credential, and a Dexcom username and password; keeps what was typed for the other. */
+    private fun showSource() {
+        val share = isShareSelected()
+        if (shownShare != null && shownShare != share) { val typed = url.text.toString(); url.setText(otherText); otherText = typed; token.setText("") }
+        shownShare = share
+        kind.visibility = if (share) View.GONE else View.VISIBLE
+        sourceHelp.text = if (share) "Reads straight from Dexcom Share (unofficial; Dexcom may change it). Use the login of the account that shares, not a follower's. Share must be on with at least one follower. Glucose only: no insulin on board, and no fitting (Share keeps 24 hours)."
+            else "Gluroo: Connections › DIY / Nightscout (Loop) gives the URL and API secret. Own Nightscout: your site address, plus a read-only access token (Admin Tools)."
+        urlLabel.text = if (share) "Dexcom username, email or phone number" else "Nightscout or Gluroo URL"
+        url.hint = if (share) "The account that shares" else "https://your-id.ns.gluroo.com or https://yoursite.example.com"
+        url.inputType = if (share) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        credentialLabel.text = if (share) "Dexcom password" else "Credential"
+        val savedMatches = Store.header(this)?.let { Share.isCredential(it) == share } == true
+        token.hint = if (savedMatches) "Saved · leave blank to keep" else if (share) "Password" else "Secret or token"
+    }
+
     private fun credentialFromForm(): String {
         val typed = token.text.toString()
-        if (typed.isBlank()) return Store.header(this) ?: throw IllegalArgumentException("Enter the API secret or access token.")
+        if (typed.isBlank()) return Store.header(this)?.takeIf { !Share.isCredential(it) } ?: throw IllegalArgumentException("Enter the API secret or access token.")
         return when (kind.indexOfChild(kind.findViewById(kind.checkedRadioButtonId))) {
             1 -> Gluroo.header(typed, true)
             2 -> Gluroo.accessToken(typed)
@@ -153,6 +195,24 @@ class MainActivity : Activity() {
 
     private fun saveAndStart() {
         val server: String; val header: String
+        if (isShareSelected()) {
+            val user = url.text.toString().trim()
+            try {
+                server = Share.SOURCE_PREFIX + Share.REGIONS[source.selectedItemPosition - 1]
+                val stored = Store.header(this)
+                val sameLogin = stored != null && Share.isCredential(stored) && Share.login(stored).first == user
+                header = if (token.text.isEmpty()) {
+                    if (!sameLogin || server != Store.server(this)) throw IllegalArgumentException("Enter the Dexcom password for this login.")
+                    stored!!
+                } else Share.credential(user, token.text.toString())
+            } catch (e: IllegalArgumentException) { status.text = e.message; return }
+            if (server != Store.server(this) || header != Store.header(this)) {
+                AlertDialog.Builder(this).setTitle("Confirm Dexcom Share")
+                    .setMessage("N8 will sign in to Dexcom Share as $user and read the newest glucose readings, about every 5 minutes while the screen is on. It never changes anything in the account.\n\nDexcom Share has no official interface for apps like this one; Dexcom may change or block it at any time. Keep the Dexcom app and its alerts as the alarm.")
+                    .setPositiveButton("Continue") { _, _ -> check(server, header) }.setNegativeButton("Cancel", null).show()
+            } else check(server, header)
+            return
+        }
         try {
             server = Gluroo.validateServer(url.text.toString())
             if (token.text.isBlank() && server != Store.server(this)) throw IllegalArgumentException("Enter the credential for this URL.")
@@ -171,14 +231,26 @@ class MainActivity : Activity() {
         status.text = "Checking with $source…"
         worker.execute {
             // One test read, so a wrong URL or credential shows up here rather than silently in the widget.
+            var accountId: String? = null
             val result = try {
-                Gluroo.entries(server, header, System.currentTimeMillis()); null
+                if (Share.isShare(server)) {
+                    val keep = if (server == Store.server(this) && header == Store.header(this)) Store.shareAccountId(this) else null
+                    Share.Client(Share.region(server), header, keep).also { it.latest(System.currentTimeMillis()); accountId = it.accountId }
+                } else Gluroo.entries(server, header, System.currentTimeMillis())
+                null
+            } catch (e: ShareException) {
+                when {
+                    e.locked -> "Dexcom has paused sign-ins for this account after too many attempts. Wait a while, then try again."
+                    e.auth -> "Dexcom refused the sign-in. Check the username and password, the region, and that this is the account that shares (not a follower's)."
+                    else -> "Dexcom Share answered with an error (${e.code ?: "HTTP " + e.status}). Try again later."
+                }
             } catch (e: ApiException) {
                 when (e.status) { 401, 403 -> "$source rejected the credential. Check it and its type."; 429 -> "$source's daily request limit is used up; try after 00:00 UTC."; else -> "$source answered HTTP ${e.status}. Check the URL." }
             } catch (e: Exception) { "Could not reach $source. Check the URL and the phone's connection." }
             runOnUiThread {
                 if (result != null) { status.text = result; return@runOnUiThread }
                 Store.saveConnection(this, server, header, useMmol)
+                if (accountId != null) Store.saveShareAccountId(this, accountId)
                 Store.setEnabled(this, true)
                 token.setText(""); token.hint = "Saved · leave blank to keep"
                 GlucoseService.start(this)
@@ -190,6 +262,7 @@ class MainActivity : Activity() {
     private fun confirmFit() {
         val server = Store.server(this); val header = Store.header(this)
         if (server == null || header == null) { fitState.text = "Connect first, then fit."; return }
+        if (Share.isShare(server)) { fitState.text = "Fitting needs weeks of readings, and Dexcom Share keeps only 24 hours. The built-in damped trend stays in use; connect a Nightscout or Gluroo site with this person's history to fit."; return }
         AlertDialog.Builder(this).setTitle("Fit estimate")
             .setMessage("N8 will download the last ${ModelFitter.FIT_DAYS} days of CGM readings from ${Gluroo.sourceName(server)} (one request, a few MB; use Wi-Fi if data is limited), fit the estimate on this phone (20 minutes, and 5/10/15 where a fit beats the built-in trend), and show how it scores on weeks it was not fitted on before you decide.\n\nNothing is uploaded and the readings are not kept. Low and high notices are not affected.")
             .setPositiveButton("Continue") { _, _ -> fit(server, header) }.setNegativeButton("Cancel", null).show()

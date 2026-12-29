@@ -23,7 +23,7 @@ object Gluroo {
     const val HISTORY_COUNT = 6
     /** Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header. */
     const val TOKEN_PREFIX = "token:"
-    private const val USER_AGENT = "N8GlucoseAndroid/1.2.0"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.4.0"
 
     /**
      * Any HTTPS Nightscout site, optionally on another port or under a path. Never plain HTTP, user info, a query,
@@ -45,7 +45,7 @@ object Gluroo {
         return uri.scheme == "https" && (uri.port == -1 || uri.port == 443) && (uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") && uri.host != null && GLUROO_HOST.matches(uri.host)
     }
 
-    fun sourceName(server: String?) = if (isGluroo(server)) "Gluroo" else "Nightscout"
+    fun sourceName(server: String?) = if (Share.isShare(server)) "Dexcom Share" else if (isGluroo(server)) "Gluroo" else "Nightscout"
 
     /** The api-secret header: SHA-1 of the plain API secret, or the 40-character header itself. */
     fun header(input: String, alreadyHashed: Boolean): String {
@@ -70,8 +70,9 @@ object Gluroo {
     /** Checks a stored credential: a 40-character api-secret header, or a prefixed access token. */
     fun credential(stored: String) = if (isToken(stored)) accessToken(stored) else header(stored, true)
 
+    /** One request per poll: the trend uses the newest 30 minutes; the sensor-quality check looks back over more readings. */
     fun entries(server: String, header: String, now: Long): Reading? =
-        Reading.parse(get(server, header, "/api/v1/entries.json?count=$HISTORY_COUNT"), now)
+        Reading.parse(get(server, header, "/api/v1/entries.json?count=${SensorQuality.READINGS_NEEDED}"), now)
 
     /** CGM entries since a time, for fitting the estimate. One GET, only when someone asks for a fit. */
     fun history(server: String, header: String, sinceMillis: Long, now: Long): String {
@@ -143,15 +144,25 @@ object Gluroo {
 }
 
 /** Request pacing, matching the PC overlay: one poll per CGM reading, never closer than 2 minutes, backing off on errors. */
-class PollPolicy(var next: Long = 0, var lastAttempt: Long = 0, var failures: Int = 0, var unauthorized: Boolean = false) {
+class PollPolicy(var next: Long = 0, var lastAttempt: Long = 0, var failures: Int = 0, var unauthorized: Boolean = false, var authFailures: Int = 0) {
     companion object {
         const val MIN_GAP = 120_000L
         const val CGM_CYCLE = 315_000L
+        /** Refused sign-ins (Dexcom Share) before N8 stops and asks for the login again; see the PC's PollPolicy.MaxAuthFailures. */
+        const val MAX_AUTH_FAILURES = 4
     }
     fun canPoll(now: Long) = !unauthorized && now >= next && now - lastAttempt >= MIN_GAP
     fun begin(now: Long) { lastAttempt = now; next = now + MIN_GAP }
+    /** A refused sign-in waits 15, 30, then 60 minutes; the fourth in a row stops. Returns the wait in minutes, or 0 when stopped. */
+    fun authRefused(now: Long): Int {
+        authFailures = minOf(authFailures + 1, MAX_AUTH_FAILURES)
+        if (authFailures >= MAX_AUTH_FAILURES) { unauthorized = true; return 0 }
+        val minutes = 15 shl (authFailures - 1)
+        next = maxOf(next, now + minutes * 60_000L)
+        return minutes
+    }
     fun success(now: Long, newest: Long?) {
-        failures = 0
+        failures = 0; authFailures = 0
         next = when {
             newest == null || now - newest > 15 * 60_000L -> lastAttempt + 300_000L
             else -> maxOf(lastAttempt + MIN_GAP, minOf(newest + CGM_CYCLE, now + 360_000L))

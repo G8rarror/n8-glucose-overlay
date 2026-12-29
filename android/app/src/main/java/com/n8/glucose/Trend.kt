@@ -24,6 +24,8 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
     var ahead: Array<Double?>? = null
     var aheadLow: Array<Double?>? = null
     var aheadHigh: Array<Double?>? = null
+    /** Sensor-quality check against the readings before; when flagged the estimate text is paused (notices are unaffected). */
+    var quality = SensorQuality.Result()
 
     /** Middle, low and high at the given horizon: 20 is the main estimate, 5/10/15 the shorter ones; null for any other horizon. */
     fun estimateAt(minutes: Int): Triple<Double?, Double?, Double?>? {
@@ -98,8 +100,19 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
             return null
         }
 
+        /** Readings from another source (Dexcom Share), any order: newest first, deduplicated and analysed like Nightscout ones. Null when empty. */
+        fun newestOf(readings: List<Reading>): Reading? {
+            if (readings.isEmpty()) return null
+            val ordered = ArrayList<Reading>()
+            for (r in readings.sortedByDescending { it.time })
+                if (ordered.isEmpty() || ordered.last().time - r.time >= 30_000) ordered.add(r)
+            analyze(ordered)
+            return ordered[0]
+        }
+
         private fun analyze(readings: List<Reading>) {
             val newest = readings[0]
+            newest.quality = SensorQuality.assess(readings)
             if (readings.size >= 2) {
                 val gap = (newest.time - readings[1].time) / 60_000.0
                 if (gap in 2.5..10.0) newest.delta = (newest.mgdl - readings[1].mgdl) * 5.0 / gap
@@ -291,7 +304,7 @@ object LearnedEstimate {
 
 /** Text for the widget and notification, shared so both always agree. */
 object Format {
-    private const val MMOL = 18.0182
+    const val MMOL = 18.0182
     fun value(mgdl: Int, mmol: Boolean) = if (mmol) "%.1f".format(java.util.Locale.ROOT, mgdl / MMOL) else mgdl.toString()
     fun unit(mmol: Boolean) = if (mmol) "mmol/L" else "mg/dL"
     private fun num(x: Double, mmol: Boolean) = if (mmol) "%.1f".format(java.util.Locale.ROOT, x / MMOL) else Math.round(x).toString()
@@ -305,6 +318,7 @@ object Format {
 
     /** The estimate at the chosen horizon (5/10/15/20 minutes), labelled; null for an unknown horizon. */
     fun estimate(r: Reading, mmol: Boolean, minutes: Int = Reading.FORECAST_MINUTES): String? {
+        if (r.quality.flagged) return r.quality.text(mmol)
         if (r.noisy) return "est. — noisy readings"
         val (m, lo, hi) = r.estimateAt(minutes) ?: return null
         if (m == null || lo == null || hi == null) return null

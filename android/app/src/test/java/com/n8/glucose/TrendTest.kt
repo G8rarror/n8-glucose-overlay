@@ -1,6 +1,7 @@
 package com.n8.glucose
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -75,7 +76,11 @@ class TrendTest {
     @Test fun noisyIsFlagged() {
         val r = parse(100, 140, 95, 135)
         assertNull(r.forecast); assertTrue(r.noisy)
-        assertEquals("est. — noisy readings", Format.estimate(r, false))
+        // A step of 40 is also a sudden step, and that more specific reason is shown.
+        assertEquals("est. paused · sudden −40 step", Format.estimate(r, false))
+        val rough = parse(100, 135, 98, 133, 97)
+        assertTrue(rough.noisy && !rough.quality.flagged)
+        assertEquals("est. — noisy readings", Format.estimate(rough, false))
     }
 
     @Test fun easingFallIsNotNoise() {
@@ -234,5 +239,24 @@ class TrendTest {
         p.fail(500, t); assertEquals(t + 120_000, p.next)
         p.fail(500, t); assertEquals(t + 240_000, p.next)
         p.fail(401, t); assertTrue(p.unauthorized && !p.canPoll(t + 10_000_000))
+    }
+
+    /** Mirrors the Windows self-test's sensor-quality checks. */
+    @Test fun sensorQuality() {
+        assertEquals("ok", parse(130, 120, 110, 100, 90, 80).quality.kind.code)
+        val step = parse(222, 218, 160, 160, 158, 157)
+        assertEquals(SensorQuality.Kind.JUMP, step.quality.kind); assertEquals(58, step.quality.size)
+        assertEquals("est. paused · sudden +58 step", Format.estimate(step, false))
+        assertEquals("est. paused · sudden +3.2 step", Format.estimate(step, true, 10))
+        val old = parse(200, 200, 200, 200, 200, 200, 200, 200, 150)
+        assertFalse(old.quality.flagged); assertTrue(Format.estimate(old, false)!!.startsWith("est. ~"))
+        assertEquals("est. paused · sudden −45 step", Format.estimate(parse(92, 90, 135, 138, 140, 142), false))
+        val gapJson = { minutes: Int -> "[{\"sgv\":140,\"date\":$now},{\"sgv\":138,\"date\":${now - 300_000}},{\"sgv\":136,\"date\":${now - 600_000}},{\"sgv\":120,\"date\":${now - 600_000 - minutes * 60_000L}}]" }
+        assertEquals("est. paused · readings resumed after 49m gap", Format.estimate(Reading.parse(gapJson(49), now)!!, false))
+        assertFalse(Reading.parse(gapJson(15), now)!!.quality.flagged)
+        assertEquals("est. paused · above sensor range", Format.estimate(parse(401, 398, 392, 385), false))
+        assertEquals("ok", SensorQuality.assess(null).kind.code)
+        val back = SensorQuality.Result.fromCode("jump", -45)
+        assertEquals(SensorQuality.Kind.JUMP, back.kind); assertEquals(SensorQuality.Kind.NONE, SensorQuality.Result.fromCode("bogus", 0).kind)
     }
 }

@@ -32,6 +32,11 @@ namespace N8
         /// <summary>Which estimate the overlay shows: 5, 10, 15 or 20 minutes ahead. Default 20.</summary>
         public int EstimateMinutes { get; set; }
         public static readonly int[] EstimateChoices = { 5, 10, 15, 20 };
+        /// <summary>Dexcom Share account ID saved after the first successful sign-in, so later sign-ins go by ID (see DexcomShareClient). Not a secret on its own; cleared when the login changes.</summary>
+        public string ShareAccountId { get; set; }
+        /// <summary>Hide the insulin row (IOB and pump-data age). Off by default; the row is always hidden for Dexcom Share, which has no insulin data.</summary>
+        public bool HideInsulin { get; set; }
+        public bool ShowsInsulinRow() { return !HideInsulin && !Credentials.IsShare(Server); }
         public Settings()
         {
             X = 40; Y = 40; ScalePercent = 100; PanelOpacity = 78;
@@ -74,8 +79,36 @@ namespace N8
             return !string.IsNullOrEmpty(server) && Uri.TryCreate(server, UriKind.Absolute, out uri) && uri.Scheme == "https" && uri.IsDefaultPort && uri.AbsolutePath == "/" &&
                 Regex.IsMatch(uri.DnsSafeHost, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ns\.gluroo\.com\z", RegexOptions.IgnoreCase);
         }
-        /// <summary>"Gluroo" or "Nightscout", for status text.</summary>
-        public static string SourceName(string server) { return IsGluroo(server) ? "Gluroo" : "Nightscout"; }
+        /// <summary>"Gluroo", "Nightscout" or "Dexcom Share", for status text.</summary>
+        public static string SourceName(string server) { return IsShare(server) ? "Dexcom Share" : IsGluroo(server) ? "Gluroo" : "Nightscout"; }
+        /// <summary>Dexcom Share sources are stored as "dexcom-share:us", "dexcom-share:ous" or "dexcom-share:jp" in Settings.Server.</summary>
+        public const string SharePrefix = "dexcom-share:";
+        public static readonly string[] ShareRegions = { "us", "ous", "jp" };
+        public static bool IsShare(string server) { return server != null && server.StartsWith(SharePrefix, StringComparison.Ordinal) && Array.IndexOf(ShareRegions, server.Substring(SharePrefix.Length)) >= 0; }
+        public static string ShareRegion(string server) { return IsShare(server) ? server.Substring(SharePrefix.Length) : null; }
+        /// <summary>A Nightscout address (see ValidateServer) or a Dexcom Share region source.</summary>
+        public static string ValidateSource(string text) { return IsShare(text) ? text : ValidateServer(text); }
+        /// <summary>Marks a stored Dexcom Share login: "share:" + base64(username) + ":" + base64(password), kept only DPAPI-encrypted.</summary>
+        public const string SharePrefixCredential = "share:";
+        public static bool IsShareCredential(string credential) { return credential != null && credential.StartsWith(SharePrefixCredential, StringComparison.Ordinal); }
+        /// <summary>The Dexcom account that shares (not a follower's): username, email or phone number, and its password.</summary>
+        public static string ShareCredential(string username, string password)
+        {
+            username = (username ?? "").Trim();
+            if (username.Length < 1 || username.Length > 254 || username.Any(char.IsControl)) throw new ArgumentException("Enter the Dexcom username, email or phone number of the account that shares (not a follower's).");
+            if (string.IsNullOrEmpty(password) || password.Length > 256 || password.Any(char.IsControl)) throw new ArgumentException("Enter the Dexcom password.");
+            return SharePrefixCredential + Convert.ToBase64String(Encoding.UTF8.GetBytes(username)) + ":" + Convert.ToBase64String(Encoding.UTF8.GetBytes(password));
+        }
+        /// <summary>Splits a stored Share credential; throws ArgumentException when it is malformed.</summary>
+        public static void ShareLogin(string credential, out string username, out string password)
+        {
+            username = password = null;
+            string[] parts = IsShareCredential(credential) ? credential.Substring(SharePrefixCredential.Length).Split(':') : new string[0];
+            try { if (parts.Length == 2) { username = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0])); password = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1])); } }
+            catch (FormatException) { }
+            if (username == null) throw new ArgumentException("The saved Dexcom login is unreadable. Enter it again.");
+            ShareCredential(username, password);
+        }
         /// <summary>Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header.</summary>
         public const string TokenPrefix = "token:";
         public static string Header(string input, bool alreadyHashed)
@@ -99,7 +132,11 @@ namespace N8
         }
         public static bool IsToken(string credential) { return credential != null && credential.StartsWith(TokenPrefix, StringComparison.Ordinal); }
         /// <summary>Checks a stored credential: a 40-character api-secret header, or a prefixed access token.</summary>
-        public static string Credential(string stored) { return IsToken(stored) ? AccessToken(stored) : Header(stored, true); }
+        public static string Credential(string stored)
+        {
+            if (IsShareCredential(stored)) { string u, p; ShareLogin(stored, out u, out p); return stored; }
+            return IsToken(stored) ? AccessToken(stored) : Header(stored, true);
+        }
         public static string Protect(string header)
         {
             return Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(header), null, DataProtectionScope.CurrentUser));
@@ -159,6 +196,8 @@ namespace N8
         public DateTimeOffset? Seen;
         /// <summary>Shorter-horizon estimates, one per entry of ShortHorizons, with their 80% ranges. Null when there is no estimate.</summary>
         public double?[] Ahead, AheadLow, AheadHigh;
+        /// <summary>Sensor-quality check of this reading against those before it; when flagged the estimate text is paused (notices are unaffected).</summary>
+        public SensorQuality.Result Quality;
         public static readonly int[] ShortHorizons = { 5, 10, 15 };
         public const int ForecastMinutes = 20;
         public string Arrow { get { return TrendArrow(Direction); } }
@@ -217,6 +256,7 @@ namespace N8
         public string EstimateText(bool mmol, int minutes)
         {
             double? m, lo, hi;
+            if (Quality != null && Quality.Flagged) return Quality.Text(mmol);
             if (!EstimateAt(minutes, out m, out lo, out hi)) return Noisy ? "est. — noisy readings" : null;
             string middle = ValueText(m, mmol), tail = " in " + minutes + "m";
             // Outside the CGM's 40-400 range the middle is already "<40" or ">400"; a range adds nothing.
@@ -253,6 +293,7 @@ namespace N8
         private static void Analyze(List<Reading> readings, TrendModel.Options options = null)
         {
             var newest = readings[0];
+            newest.Quality = SensorQuality.Assess(readings);
             if (readings.Count >= 2)
             {
                 double gap = (newest.Time - readings[1].Time).TotalMinutes;

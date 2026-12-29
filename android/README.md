@@ -1,6 +1,6 @@
 # N8 Glucose for Android
 
-A home-screen widget (plus a small silent notification) showing glucose from Gluroo or any Nightscout site: trend arrow, change per 5 minutes, a 5- to 20-minute estimate range, a low/high notice and insulin on board. It uses the same read-only requests, estimate, fit and notices as the Windows overlay.
+A home-screen widget (plus a small silent notification) showing glucose from Gluroo, any Nightscout site, or Dexcom Share: trend arrow, change per 5 minutes, a 5- to 20-minute estimate range, a low/high notice and insulin on board (Gluroo and Nightscout only). It uses the same read-only requests, estimate, fit, sensor-quality checks and notices as the Windows overlay.
 
 **Secondary display only.** It never alerts, never changes anything on the site, and never talks to the pump. Keep relying on CGM, app and pump alarms.
 
@@ -15,9 +15,9 @@ A home-screen widget (plus a small silent notification) showing glucose from Glu
 
 Android 8.0 or newer. The app is installed from an APK file, not the Play Store.
 
-1. Copy `N8-Glucose-Android-1.3.0.apk` to the phone (USB cable, Google Drive, or email to yourself).
+1. Copy `N8-Glucose-Android-1.4.0.apk` to the phone (USB cable, Google Drive, or email to yourself).
 2. Open it on the phone. Android asks to allow installs from that source (Files, Drive, or Gmail); allow it for this install. Google Play Protect may warn that it does not recognise the app; choose **Install anyway**.
-3. Open **N8 Glucose**, enter the site URL (Gluroo: `https://your-id.ns.gluroo.com`; Nightscout: your site address), choose the credential type (**API secret**, the 40-character **API secret header**, or a Nightscout **read-only access token** from Admin Tools, which is the safest choice), paste it, and tap **Save and start**. For an address that is not Gluroo's, the app asks you to confirm the site first. It makes one test request and reports whether the site accepted it. Allow notifications when asked.
+3. Open **N8 Glucose** and pick the **Source**. For Gluroo or Nightscout, enter the site URL (Gluroo: `https://your-id.ns.gluroo.com`; Nightscout: your site address), choose the credential type (**API secret**, the 40-character **API secret header**, or a Nightscout **read-only access token** from Admin Tools, which is the safest choice), paste it, and tap **Save and start**. For an address that is not Gluroo's, the app asks you to confirm the site first. For **Dexcom Share** (from 1.4.0), pick the account's region and enter the username and password of the account that shares (the Dexcom account on the phone wearing the sensor, with Share on and at least one follower; a follower's login does not work). Either way it makes one test request and reports whether it was accepted. Allow notifications when asked.
 4. Add the widget: long-press the home screen › **Widgets** › **N8 Glucose**, or tap **Add widget to home screen** in the app. It can be resized.
 5. On phones that close background apps aggressively (Samsung, Xiaomi, OnePlus and others), tap **Battery settings for N8 Glucose** and set battery use to **Unrestricted**.
 
@@ -27,6 +27,8 @@ It restarts itself after a reboot. **Stop** pauses it; **Forget connection** rem
 
 **Estimate** (in the app) picks how far ahead the widget and notification look: 5, 10, 15 or 20 minutes; the default is 20. Shorter estimates miss by less but give less warning. The label shows the choice (`in 10m`); low and high notices do not change with it.
 
+**Dexcom Share** is the interface Dexcom's follow app uses; it is not an official or documented API and may change. The app looks up the account ID once, saves it, then signs in by ID and reuses the session. A refused sign-in waits 15, 30, then 60 minutes, and the fourth refusal in a row stops until the login is saved again, so the account is never locked; "too many attempts" from Dexcom stops at once. Share has glucose only (no IOB) and keeps 24 hours, so **Fit estimate to my data** needs a Gluroo or Nightscout site.
+
 ## Widget states
 
 | Shows | Meaning |
@@ -35,6 +37,7 @@ It restarts itself after a reboot. **Stop** pauses it; **Forget connection** rem
 | `STALE` (amber) | Latest reading is 10 minutes old or more; estimate and change are hidden. |
 | `OFFLINE` (red) | The last request failed; the line below says why. |
 | `est. ~178 (150–205) in 20m` | Estimate at the chosen horizon (default 20 minutes) with a range that should hold the later reading about 80% of the time: the damped trend, or the fitted estimate once one is in use (same as the Windows overlay). `est. — noisy readings` when readings are chaotic. |
+| `est. paused · sudden +58 step` | The newest reading looks unreliable, so the estimate is paused: above 400 or below 40, a jump of 40 or more between readings up to 7.5 minutes apart in the last 30 minutes, or the first 30 minutes after a gap of 25 minutes or more. The reading and notices are unaffected. |
 | `Heading below 70 in ~15m · estimate` | Amber notice when the estimate reaches 70 within 30 minutes while falling. Not an alarm. |
 | `Low possible now · check finger stick` | CGM at or below 85 and falling (or at or below 70 and not rising): in a fast fall the real level can be well below the CGM. |
 | `IOB 1.35 u` | The site's insulin on board (Gluroo, Loop, AndroidAPS, Trio or OpenAPS), hidden once 25 minutes old. Only as current as the pump data on the site (Tandem uploads about hourly). |

@@ -239,8 +239,10 @@ namespace N8
                 Text(g, delta == null ? unit : unit + "   " + delta + " / 5m", 20, 103, 10, FontStyle.Regular, Color.FromArgb(202, 216, 227), 160, 18);
                 string estimate = r == null || stale ? null : r.EstimateText(s.Mmol, s.EstimateMinutes);
                 if (estimate != null) Text(g, estimate, 120, 103, 10, FontStyle.Regular, Color.FromArgb(160, 178, 192), 202, 18, StringAlignment.Far);
-                // Insulin row: Gluroo's IOB, and how old the newest pump data behind it is.
+                // Insulin row: Gluroo's IOB, and how old the newest pump data behind it is. Optional; never for Dexcom Share (no insulin data).
                 var amber = Color.FromArgb(255, 205, 112);
+                if (s.ShowsInsulinRow())
+                {
                 bool iobShown = state.Insulin != null && state.Insulin.IsShowable(now);
                 Text(g, "IOB", 20, 126, 10, FontStyle.Bold, Color.FromArgb(160, 178, 192), 40, 20);
                 Text(g, iobShown ? state.Insulin.IobText() + " u" : "—", 52, 122, 13, FontStyle.Bold, Color.White, 110, 24);
@@ -248,6 +250,7 @@ namespace N8
                 bool pumpLate = pumpAge == null || pumpAge.Value.TotalMinutes > PumpSync.LateMinutes;
                 string pumpText = pumpAge == null ? "pump data age unknown" : "pump data " + (state.PumpDataApprox ? "~" : "") + Age(pumpAge.Value).Replace(" ago", " old");
                 Text(g, pumpText, 160, 127, 9, FontStyle.Regular, pumpLate ? amber : Color.FromArgb(160, 178, 192), 162, 18, StringAlignment.Far);
+                }
                 string age = r == null ? "No reading received" : "Read " + r.Time.ToLocalTime().ToString("dd MMM · HH:mm:ss") + "  ·  " + Age(now - r.Time);
                 Text(g, age, 20, 150, 9, FontStyle.Regular, Color.FromArgb(227, 235, 242), 303, 18);
                 string status = !s.Locked ? "MOVE · drag to move · corner to resize · Ctrl+Alt+G" : state.Status;

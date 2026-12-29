@@ -22,6 +22,7 @@ namespace N8
         /// <summary>Nightscout's ar2 plugin: log(BG/140) as an AR(2) with these coefficients, one step per 5 minutes.</summary>
         public static readonly double[] Ar2 = { -0.723, 1.716 };
         public const double Ar2Reference = 140;
+        const int QualityCount = SensorQuality.ReadingsNeeded;
 
         public static readonly string[] ModelNames =
         {
@@ -38,7 +39,7 @@ namespace N8
         public sealed class Point
         {
             public DateTimeOffset T; public int G; public double V, Scale; public int Fold;
-            public List<Reading> Window; public double[] X;
+            public List<Reading> Window, Recent; public double[] X;
             public double?[] Target = new double?[Horizons.Length];
             public double[] DampedMid = new double[Horizons.Length], DampedSd = new double[Horizons.Length], Ar2Mid = new double[Horizons.Length];
             /// <summary>[model][horizon] predictions; NaN when the model gave none.</summary>
@@ -82,7 +83,9 @@ namespace N8
                 if (st.Noisy) continue;
                 double step = (window[0].Time - window[1].Time).TotalMinutes;
                 if (step < 2.5 || step > 7.5) continue;
-                var p = new Point { T = d[i].Time, G = d[i].Mgdl, V = st.Rate, Scale = st.Scale, Window = window, X = LearnedEstimate.Features(window, st.Rate),
+                var recent = new List<Reading>();
+                for (int k = i; k >= 0 && recent.Count < QualityCount; k--) recent.Add(d[k]);
+                var p = new Point { T = d[i].Time, G = d[i].Mgdl, V = st.Rate, Scale = st.Scale, Window = window, Recent = recent, X = LearnedEstimate.Features(window, st.Rate),
                     Fold = span <= 0 ? 0 : Math.Min(Folds - 1, (int)((d[i].Time - d[0].Time).TotalDays / (span / Folds))) };
                 double y0 = Math.Log(window[1].Mgdl / Ar2Reference), y1 = Math.Log(window[0].Mgdl / Ar2Reference);
                 for (int h = 0; h < Horizons.Length; h++)
@@ -291,12 +294,60 @@ namespace N8
             b.AppendLine("fall≥1 / rise≥1: MAE while the filtered rate was at least 1 mg/dL/min down / up. ≤80: MAE when the later reading was 80 or below.");
             b.AppendLine("lows missed: later reading 70 or below while the estimate said 90 or more.");
             b.AppendLine();
+            b.Append(QualityReport(points));
+            b.AppendLine();
             string arrival = ForecastLog.ArrivalReport(logLines);
             b.Append(arrival.Length > 0 ? arrival : "Reading arrival: no arrival times in the forecast log yet (recorded from 1.5.0 on).\r\n");
             return b.ToString();
         }
 
         static double Hour(Score s, int k) { return s.HourN[k] > 0 ? s.HourAbs[k] / s.HourN[k] : double.NaN; }
+
+        /// <summary>How the estimate did at moments a sensor-quality flag would pause it, against the rest: the shown settings and a few neighbours.</summary>
+        public static string QualityReport(List<Point> points)
+        {
+            var b = new StringBuilder();
+            int h20 = Array.IndexOf(Horizons, 20);
+            var scored = points.Where(p => p.Target[h20] != null && p.Recent != null).ToList();
+            b.AppendLine("== Sensor-quality flags, 20 minutes ahead (" + scored.Count + " moments; the estimate is paused while flagged)");
+            b.AppendLine("Setting                     flagged   MAE flagged/other (damped)   (fitted near lows)   miss>40 flagged/other   above  below  step  gap");
+            var d = SensorQuality.Default;
+            var variants = new List<KeyValuePair<string, SensorQuality.Options>>
+            {
+                new KeyValuePair<string, SensorQuality.Options>("shown: step " + d.JumpMgdl + ", gap " + d.GapMinutes, d),
+            };
+            foreach (int j in new[] { 30, 50, 60 }) { var o = d.Copy(); o.JumpMgdl = j; variants.Add(new KeyValuePair<string, SensorQuality.Options>("step " + j, o)); }
+            foreach (int g in new[] { 15, 40 }) { var o = d.Copy(); o.GapMinutes = g; variants.Add(new KeyValuePair<string, SensorQuality.Options>("gap " + g, o)); }
+            foreach (var v in variants)
+            {
+                int n = 0, bigF = 0, bigO = 0; double dF = 0, dO = 0, hF = 0, hO = 0; int hFn = 0, hOn = 0;
+                var kinds = new int[5];
+                foreach (var p in scored)
+                {
+                    var q = SensorQuality.Assess(p.Recent, v.Value);
+                    double actual = p.Target[h20].Value, miss = Math.Abs(p.Mid[DampedShown, h20] - actual);
+                    double hm = p.Mid[Hybrid, h20];
+                    if (q.Flagged)
+                    {
+                        n++; kinds[(int)q.Kind]++; dF += miss; if (miss > 40) bigF++;
+                        if (!double.IsNaN(hm)) { hF += Math.Abs(hm - actual); hFn++; }
+                    }
+                    else
+                    {
+                        dO += miss; if (miss > 40) bigO++;
+                        if (!double.IsNaN(hm)) { hO += Math.Abs(hm - actual); hOn++; }
+                    }
+                }
+                int other = scored.Count - n;
+                b.AppendLine(string.Format(CultureInfo.InvariantCulture, "{0,-27} {1,5} {2,5}%   {3,6} / {4,-6}               {5,6} / {6,-6}      {7,6} / {8,-6}      {9,5} {10,6} {11,5} {12,4}",
+                    v.Key, n, F(100.0 * n / Math.Max(1, scored.Count), "0.0"), F(n > 0 ? dF / n : double.NaN), F(other > 0 ? dO / other : double.NaN),
+                    F(hFn > 0 ? hF / hFn : double.NaN), F(hOn > 0 ? hO / hOn : double.NaN),
+                    F(n > 0 ? 100.0 * bigF / n : double.NaN, "0") + "%", F(other > 0 ? 100.0 * bigO / other : double.NaN, "0") + "%",
+                    kinds[(int)SensorQuality.Kind.AboveRange], kinds[(int)SensorQuality.Kind.BelowRange], kinds[(int)SensorQuality.Kind.Jump], kinds[(int)SensorQuality.Kind.Resumed]));
+            }
+            b.AppendLine("A flag earns its place when flagged moments miss by clearly more than the others (the estimate would have misled).");
+            return b.ToString();
+        }
 
         static int? At(List<Reading> d, DateTimeOffset target, int from)
         {

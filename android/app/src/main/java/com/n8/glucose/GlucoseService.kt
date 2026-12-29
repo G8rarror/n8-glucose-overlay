@@ -97,11 +97,19 @@ class GlucoseService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private var share: Share.Client? = null
+    /** One Share session per saved login, reused between polls; a changed login or region gets a new one. */
+    private fun shareClient(server: String, header: String): Share.Client {
+        val region = Share.region(server)
+        share?.let { if (it.matches(region, header)) return it }
+        return Share.Client(region, header, Store.shareAccountId(this)).also { share = it }
+    }
+
     private fun poll() {
         val now = System.currentTimeMillis()
         val server = Store.server(this); val header = Store.header(this)
         if (server == null || header == null) { update(snapshot.with(status = "Open N8 Glucose to connect", error = true)); return }
-        if (policy.unauthorized) { update(snapshot.with(status = "Authentication failed · update in app", error = true)); return }
+        if (policy.unauthorized) { update(snapshot.with(status = if (Share.isShare(server)) "Dexcom sign-in stopped · save the login in app" else "Authentication failed · update in app", error = true)); return }
         if (busy || !policy.canPoll(now)) return
         busy = true
         policy.begin(now); Store.savePolicy(this, policy)
@@ -109,7 +117,11 @@ class GlucoseService : Service() {
             var next = snapshot
             try {
                 LearnedEstimate.current = Store.fitted(this)
-                val reading = Gluroo.entries(server, header, System.currentTimeMillis())
+                val isShare = Share.isShare(server)
+                val reading = if (isShare) {
+                    val client = shareClient(server, header)
+                    client.latest(System.currentTimeMillis()).also { if (client.accountId != Store.shareAccountId(this)) Store.saveShareAccountId(this, client.accountId) }
+                } else Gluroo.entries(server, header, System.currentTimeMillis())
                 val after = System.currentTimeMillis()
                 next = when {
                     reading == null -> next.with(status = "No readings returned", error = false)
@@ -117,11 +129,20 @@ class GlucoseService : Service() {
                     else -> next.with(reading = reading, status = Gluroo.sourceName(server) + " connected", error = false)
                 }
                 policy.success(after, next.reading?.time)
-                if (after - next.iobTime >= IOB_POLL_MS - 5_000) {
+                // Dexcom Share carries glucose only: no insulin on board.
+                if (isShare) next = next.with(iob = null, iobTime = 0)
+                else if (after - next.iobTime >= IOB_POLL_MS - 5_000) {
                     try { next = next.with(iob = Gluroo.iob(server, header), iobTime = System.currentTimeMillis()) }
                     catch (e: ApiException) { if (e.status == 429) { policy.fail(429, after); next = next.with(status = "Daily API limit · paused until 00:00 UTC", error = true) } }
                     catch (e: Exception) { /* IOB is optional; glucose is unaffected */ }
                 }
+            } catch (e: ShareException) {
+                val now2 = System.currentTimeMillis()
+                next = next.with(error = true, status = when {
+                    e.locked -> { policy.unauthorized = true; "Dexcom paused sign-ins · wait, then save in app" }
+                    e.auth -> policy.authRefused(now2).let { wait -> if (wait == 0) "Dexcom sign-in refused · update in app" else "Dexcom sign-in refused · retry in ${wait}m" }
+                    else -> { policy.fail(0, now2); "Dexcom Share unavailable · retry scheduled" }
+                })
             } catch (e: ApiException) {
                 policy.fail(e.status, System.currentTimeMillis())
                 next = next.with(error = true, status = when {

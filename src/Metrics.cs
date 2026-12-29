@@ -22,6 +22,8 @@ namespace N8
         /// <summary>5/10/15-minute estimates (Reading.ShortHorizons) and ranges; entries are null when unknown.</summary>
         public double?[] Ahead = new double?[Reading.ShortHorizons.Length], AheadLow = new double?[Reading.ShortHorizons.Length], AheadHigh = new double?[Reading.ShortHorizons.Length];
         public string Direction;
+        /// <summary>Sensor-quality code of the newest fresh reading ("ok", "jump", ...); null when unknown.</summary>
+        public string Quality;
         public DateTimeOffset? ReadingTime, PumpData;
         public bool PumpDataApprox;
         public int StaleMinutes = 10;
@@ -39,6 +41,7 @@ namespace N8
                 if (!stale)
                 {
                     s.Delta = r.Delta;
+                    if (r.Quality != null) s.Quality = r.Quality.Code;
                     if (r.Forecast != null && r.ForecastLow != null && r.ForecastHigh != null) { s.Estimate = r.Forecast; s.EstimateLow = r.ForecastLow; s.EstimateHigh = r.ForecastHigh; }
                     if (r.Ahead != null && r.AheadLow != null && r.AheadHigh != null)
                         for (int i = 0; i < s.Ahead.Length && i < r.Ahead.Length; i++) { s.Ahead[i] = r.Ahead[i]; s.AheadLow[i] = r.AheadLow[i]; s.AheadHigh[i] = r.AheadHigh[i]; }
@@ -72,6 +75,7 @@ namespace N8
                 Gauge(b, "n8_glucose_trend", "CGM trend arrow: -3 double down to +3 double up; the label carries the Nightscout name.",
                     "{direction=\"" + Safe(Direction ?? "None") + "\"}", TrendCode(Direction));
             }
+            if (Quality != null) Gauge(b, "n8_sensor_quality_flag", "1 while a sensor-quality check pauses the estimate text (kind: jump, resumed, above_range, below_range); 0 with kind ok.", "{kind=\"" + Safe(Quality) + "\"}", Quality == "ok" ? 0 : 1);
             if (Delta != null) Gauge(b, "n8_glucose_delta_mgdl", "Change since the previous reading, mg/dL per 5 minutes.", null, Delta.Value);
             if (Estimate != null)
             {

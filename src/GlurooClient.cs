@@ -19,6 +19,8 @@ namespace N8
     {
         /// <summary>About 30 minutes of 5-minute CGM readings, for delta and forecast. Still one request per poll.</summary>
         public const int HistoryCount = 6;
+        /// <summary>Readings fetched per poll: the trend uses the newest 30 minutes; the sensor-quality check looks back further. Still one request.</summary>
+        public const int FetchCount = SensorQuality.ReadingsNeeded;
         private readonly HttpClient http;
         public GlurooClient() : this(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate }) { }
         internal GlurooClient(HttpMessageHandler handler)
@@ -32,7 +34,7 @@ namespace N8
         public const int TreatmentsMaxBytes = 1048576;
         public async Task<Reading> FetchAsync(string server, string header, CancellationToken cancel)
         {
-            string json = await GetAsync(server, header, "/api/v1/entries.json?count=" + HistoryCount, 65536, cancel).ConfigureAwait(false);
+            string json = await GetAsync(server, header, "/api/v1/entries.json?count=" + FetchCount, 65536, cancel).ConfigureAwait(false);
             return Reading.Parse(json, DateTimeOffset.UtcNow);
         }
         /// <summary>Gluroo's insulin on board, from the documented devicestatus endpoint. GET only.</summary>
@@ -104,10 +106,25 @@ namespace N8
         public DateTimeOffset Next = DateTimeOffset.MinValue;
         public DateTimeOffset LastAttempt = DateTimeOffset.MinValue;
         public bool Unauthorized;
+        /// <summary>Consecutive refused sign-ins (Dexcom Share). Reset by a successful poll.</summary>
+        public int AuthFailures;
         private int failures;
         public bool CanPoll(DateTimeOffset now) { return !Unauthorized && now >= Next && now - LastAttempt >= TimeSpan.FromSeconds(120); }
         public void Begin(DateTimeOffset now, int seconds) { LastAttempt = now; Next = now.AddSeconds(Math.Max(120, seconds)); }
-        public void Success() { failures = 0; }
+        public void Success() { failures = 0; AuthFailures = 0; }
+        /// <summary>Sign-ins Dexcom refuses before N8 stops and asks for the login again. Dexcom has refused good passwords now and then,
+        /// so one refusal is not final; a few, spaced 15, 30 and 60 minutes apart, are, which keeps a wrong password from locking the account.</summary>
+        public const int MaxAuthFailures = 4;
+        /// <summary>A refused sign-in: waits 15, 30, then 60 minutes; the fourth in a row stops until the login is saved again. Returns the wait in minutes, or 0 when stopped.</summary>
+        public int AuthRefused(DateTimeOffset now)
+        {
+            AuthFailures = Math.Min(AuthFailures + 1, MaxAuthFailures);
+            if (AuthFailures >= MaxAuthFailures) { Unauthorized = true; return 0; }
+            int minutes = 15 << (AuthFailures - 1);
+            var retry = now.AddMinutes(minutes);
+            if (retry > Next) Next = retry;
+            return minutes;
+        }
         /// <summary>Dexcom posts about every 5 minutes; poll again shortly after the next reading is due.</summary>
         public const int CgmCycleSeconds = 315;
         /// <summary>
@@ -139,8 +156,9 @@ namespace N8
         public long NextTicks { get; set; }
         public long AttemptTicks { get; set; }
         public bool Unauthorized { get; set; }
-        public static RateRecord From(PollPolicy p) { return new RateRecord { NextTicks = p.Next.UtcTicks, AttemptTicks = p.LastAttempt.UtcTicks, Unauthorized = p.Unauthorized }; }
-        public PollPolicy ToPolicy() { return new PollPolicy { Next = new DateTimeOffset(NextTicks, TimeSpan.Zero), LastAttempt = new DateTimeOffset(AttemptTicks, TimeSpan.Zero), Unauthorized = Unauthorized }; }
+        public int AuthFailures { get; set; }
+        public static RateRecord From(PollPolicy p) { return new RateRecord { NextTicks = p.Next.UtcTicks, AttemptTicks = p.LastAttempt.UtcTicks, Unauthorized = p.Unauthorized, AuthFailures = p.AuthFailures }; }
+        public PollPolicy ToPolicy() { return new PollPolicy { Next = new DateTimeOffset(NextTicks, TimeSpan.Zero), LastAttempt = new DateTimeOffset(AttemptTicks, TimeSpan.Zero), Unauthorized = Unauthorized, AuthFailures = Math.Max(0, Math.Min(PollPolicy.MaxAuthFailures, AuthFailures)) }; }
     }
 
     /// <summary>Persisted per-origin request cooldowns, shared by the overlay and the treatments check.</summary>

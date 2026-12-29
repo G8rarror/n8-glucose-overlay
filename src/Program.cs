@@ -10,7 +10,7 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("A secondary Nightscout and Gluroo glucose display for Windows")]
 [assembly: AssemblyCompany("N8")]
 [assembly: AssemblyProduct("N8 Glucose Overlay")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace N8
 {
@@ -26,9 +26,11 @@ namespace N8
             if (args.Contains("--self-test")) return Verification.Run(args);
             if (args.Contains("--preview")) return Verification.Preview(args);
             if (args.Contains("--smoke-test")) return Verification.Smoke(args);
+            if (args.Contains("--ui-preview")) return Verification.UiPreview(args);
             if (args.Contains("--treatments-check")) return TreatmentsCheck.Run(args);
             if (args.Contains("--backtest")) return Backtest.Run(args);
             if (args.Contains("--fit")) return Backtest.Fit(args);
+            if (args.Contains("--dexcom-api-fit")) return DexcomApiClient.Run(args);
             if (args.Contains("--evaluate")) return Evaluation.Run(args);
             bool created;
             using (var mutex = new Mutex(true, MutexName(), out created))

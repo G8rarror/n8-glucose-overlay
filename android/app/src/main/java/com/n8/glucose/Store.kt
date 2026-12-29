@@ -32,7 +32,7 @@ class Snapshot(
             put("mgdl", r.mgdl); put("time", r.time); put("direction", r.direction ?: "")
             r.delta?.let { put("delta", it) }; r.forecast?.let { put("forecast", it) }
             r.forecastLow?.let { put("lo", it) }; r.forecastHigh?.let { put("hi", it) }
-            put("noisy", r.noisy); put("lowNow", r.lowNow); r.lowInMinutes?.let { put("lowIn", it) }; r.highInMinutes?.let { put("highIn", it) }
+            put("noisy", r.noisy); put("quality", r.quality.kind.code); put("qualitySize", r.quality.size); put("lowNow", r.lowNow); r.lowInMinutes?.let { put("lowIn", it) }; r.highInMinutes?.let { put("highIn", it) }
             fun arr(a: Array<Double?>?) = a?.let { JSONArray().apply { it.forEach { x -> put(x ?: JSONObject.NULL) } } }
             arr(r.ahead)?.let { put("ahead", it) }; arr(r.aheadLow)?.let { put("aheadLo", it) }; arr(r.aheadHigh)?.let { put("aheadHi", it) }
         }
@@ -55,9 +55,14 @@ object Store {
     fun header(c: Context): String? = try { prefs(c).getString("header", null)?.let { decrypt(it) } } catch (e: Exception) { null }
 
     fun saveConnection(c: Context, server: String, header: String, mmol: Boolean) {
+        // A different source or login may be a different Dexcom account: look its ID up again.
+        val keepId = server == server(c) && header == header(c)
         prefs(c).edit().putString("server", server).putString("header", encrypt(header)).putBoolean("mmol", mmol)
-            .putBoolean("unauthorized", false).putLong("next", 0).apply()
+            .putBoolean("unauthorized", false).putInt("authFailures", 0).putLong("next", 0).apply { if (!keepId) remove("shareAccountId") }.apply()
     }
+    /** Dexcom Share account ID saved after the first sign-in, so later sign-ins go by ID. */
+    fun shareAccountId(c: Context): String? = prefs(c).getString("shareAccountId", null)
+    fun saveShareAccountId(c: Context, id: String?) = prefs(c).edit().putString("shareAccountId", id).apply()
     fun saveUnits(c: Context, mmol: Boolean) = prefs(c).edit().putBoolean("mmol", mmol).apply()
 
     /** Which estimate the widget and notification show: 5, 10, 15 or 20 minutes ahead; anything else (or unset) is 20. */
@@ -69,9 +74,9 @@ object Store {
     fun fitted(c: Context): FittedModel? = FittedModel.fromJson(prefs(c).getString("fitted", null))
     fun saveFitted(c: Context, m: FittedModel?) = prefs(c).edit().apply { if (m == null) remove("fitted") else putString("fitted", m.toJson()) }.apply()
 
-    fun loadPolicy(c: Context) = prefs(c).let { PollPolicy(it.getLong("next", 0), it.getLong("lastAttempt", 0), it.getInt("failures", 0), it.getBoolean("unauthorized", false)) }
+    fun loadPolicy(c: Context) = prefs(c).let { PollPolicy(it.getLong("next", 0), it.getLong("lastAttempt", 0), it.getInt("failures", 0), it.getBoolean("unauthorized", false), it.getInt("authFailures", 0).coerceIn(0, PollPolicy.MAX_AUTH_FAILURES)) }
     fun savePolicy(c: Context, p: PollPolicy) = prefs(c).edit().putLong("next", p.next).putLong("lastAttempt", p.lastAttempt)
-        .putInt("failures", p.failures).putBoolean("unauthorized", p.unauthorized).apply()
+        .putInt("failures", p.failures).putBoolean("unauthorized", p.unauthorized).putInt("authFailures", p.authFailures).apply()
 
     fun saveSnapshot(c: Context, s: Snapshot) = prefs(c).edit().putString("snapshot", s.toJson()).apply()
     fun loadSnapshot(c: Context): Snapshot {
@@ -81,7 +86,7 @@ object Store {
             val reading = if (o.has("mgdl")) Reading(o.getInt("mgdl"), o.getLong("time"), o.optString("direction").ifEmpty { null }).apply {
                 if (o.has("delta")) delta = o.getDouble("delta"); if (o.has("forecast")) forecast = o.getDouble("forecast")
                 if (o.has("lo")) forecastLow = o.getDouble("lo"); if (o.has("hi")) forecastHigh = o.getDouble("hi")
-                noisy = o.optBoolean("noisy"); lowNow = o.optBoolean("lowNow"); if (o.has("lowIn")) lowInMinutes = o.getInt("lowIn"); if (o.has("highIn")) highInMinutes = o.getInt("highIn")
+                noisy = o.optBoolean("noisy"); quality = SensorQuality.Result.fromCode(o.optString("quality", "ok"), o.optInt("qualitySize")); lowNow = o.optBoolean("lowNow"); if (o.has("lowIn")) lowInMinutes = o.getInt("lowIn"); if (o.has("highIn")) highInMinutes = o.getInt("highIn")
                 fun arr(k: String) = o.optJSONArray(k)?.let { a -> Array(a.length()) { i -> if (a.isNull(i)) null else a.getDouble(i) } }
                 ahead = arr("ahead"); aheadLow = arr("aheadLo"); aheadHigh = arr("aheadHi")
             } else null

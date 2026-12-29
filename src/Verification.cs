@@ -312,6 +312,24 @@ namespace N8
                 var dampedOnly = TrendModel.Default.Copy(); dampedOnly.Learned = false;
                 var highFlat = Reading.Parse(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now);
                 Check(highFlat.Forecast < 255 && Reading.AnalyzeNewest(Reading.ParseAll(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now), dampedOnly).Forecast > 259, "Fitted estimate expects a flat high to come down; the damped trend alone does not");
+                // Sensor-quality flags pause the estimate text only.
+                Check(!rising.Quality.Flagged && rising.Quality.Code == "ok", "Steady 10 mg/dL steps raise no quality flag");
+                var stepUp = Reading.Parse(series(new[] { 222, 218, 160, 160, 158, 157 }, 5), now);
+                Check(stepUp.Quality.Kind == SensorQuality.Kind.Jump && stepUp.Quality.Size == 58 && stepUp.EstimateText(false) == "est. paused · sudden +58 step" &&
+                    stepUp.EstimateText(true, 10) == "est. paused · sudden +3.2 step", "A +58 step pauses the estimate and says why, in either unit");
+                var oldStep = Reading.Parse(series(new[] { 200, 200, 200, 200, 200, 200, 200, 200, 150 }, 5), now);
+                Check(!oldStep.Quality.Flagged && oldStep.EstimateText(false).StartsWith("est. ~"), "A step more than 30 minutes back no longer pauses the estimate");
+                var stepDown = Reading.Parse(series(new[] { 92, 90, 135, 138, 140, 142 }, 5), now);
+                Check(stepDown.Quality.Kind == SensorQuality.Kind.Jump && stepDown.Quality.Size == -45 && stepDown.EstimateText(false) == "est. paused · sudden −45 step", "A sudden drop pauses the estimate");
+                var drop45 = Reading.Parse(series(new[] { 75, 120, 125, 128, 130, 131 }, 5), now);
+                Check(drop45.Quality.Kind == SensorQuality.Kind.Jump && drop45.LowNow == (drop45.Mgdl <= TrendModel.CheckBelow && drop45.Rate <= TrendModel.Default.LowWarnRate), "Quality flag never suppresses the finger-stick notice");
+                var resumed = Reading.Parse("[{\"sgv\":140,\"date\":" + ms + "},{\"sgv\":138,\"date\":" + (ms - 300000) + "},{\"sgv\":136,\"date\":" + (ms - 600000) + "},{\"sgv\":120,\"date\":" + (ms - 600000 - 49 * 60000) + "}]", now);
+                Check(resumed.Quality.Kind == SensorQuality.Kind.Resumed && resumed.EstimateText(false) == "est. paused · readings resumed after 49m gap", "Readings after a 49-minute gap pause the estimate (new sensor or signal loss)");
+                var shortGap = Reading.Parse("[{\"sgv\":140,\"date\":" + ms + "},{\"sgv\":138,\"date\":" + (ms - 300000) + "},{\"sgv\":136,\"date\":" + (ms - 600000) + "},{\"sgv\":130,\"date\":" + (ms - 600000 - 15 * 60000) + "}]", now);
+                Check(!shortGap.Quality.Flagged, "A 15-minute gap is not flagged");
+                var high = Reading.Parse(series(new[] { 401, 398, 392, 385 }, 5), now);
+                Check(high.Quality.Kind == SensorQuality.Kind.AboveRange && high.EstimateText(false) == "est. paused · above sensor range", "Above the sensor range pauses the estimate");
+                Check(SensorQuality.Assess(null).Code == "ok" && SensorQuality.Assess(new List<Reading>()).Code == "ok", "Quality check with no readings is ok");
                 LearnedEstimate.Current = null;
                 Check(Reading.Parse(series(new[] { 260, 260, 260, 260, 260, 260 }, 5), now).Forecast > 259, "Without a fit, the shown estimate is the damped trend (the default for everyone)");
                 FitChecks(folder);
@@ -391,6 +409,8 @@ namespace N8
                 policy = new PollPolicy(); policy.Begin(now, 120); policy.Schedule(now, null, 120);
                 Check(policy.Next == now.AddSeconds(300) && !policy.CanPoll(now.AddSeconds(299)), "No data falls back to 5 minutes");
                 HttpTests(header).GetAwaiter().GetResult();
+                ShareTests(now).GetAwaiter().GetResult();
+                DexcomApiTests().GetAwaiter().GetResult();
                 using (var image = OverlayWindow.Draw(new Settings(), new DisplayState { Reading = reading }, now, 1))
                     Check(image.GetPixel(0, 0).A == 0 && image.GetPixel(170, 115).A > 0, "Per-pixel transparent corners and translucent panel");
                 using (var image = OverlayWindow.Draw(new Settings { PanelOpacity = 0 }, new DisplayState(), now, 1))
@@ -415,18 +435,159 @@ namespace N8
             public Func<HttpRequestMessage, HttpResponseMessage> Respond;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { return Task.FromResult(Respond(request)); }
         }
+        private static async Task ShareTests(DateTimeOffset now)
+        {
+            const string account = "11111111-2222-3333-4444-555555555555", session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+            string login = Credentials.ShareCredential(" parent@example.com ", "pa:ss wörd");
+            string u, p; Credentials.ShareLogin(login, out u, out p);
+            Check(u == "parent@example.com" && p == "pa:ss wörd" && Credentials.Unprotect(Credentials.Protect(login)) == login, "Dexcom login: username trimmed, password kept exactly, DPAPI round trip");
+            Reject(delegate { Credentials.ShareCredential("", "x"); }, "Dexcom login: username required");
+            Reject(delegate { Credentials.ShareCredential("a", ""); }, "Dexcom login: password required");
+            Check(Credentials.IsShare("dexcom-share:ous") && !Credentials.IsShare("dexcom-share:eu") && Credentials.ValidateSource("dexcom-share:us") == "dexcom-share:us" && Credentials.SourceName("dexcom-share:jp") == "Dexcom Share", "Share sources: us, ous, jp only");
+            Reject(delegate { Credentials.ValidateSource("dexcom-share:https://evil.test"); }, "Share source cannot smuggle an address");
+            Func<long, string> wt = ms => "Date(" + ms + ")";
+            long t0 = now.ToUnixTimeMilliseconds();
+            string readings = "[" + string.Join(",", Enumerable.Range(0, 12).Select(k => "{\"WT\":\"" + wt(t0 - 60000 - k * 300000L) + "\",\"ST\":\"x\",\"DT\":\"Date(" + (t0 - k * 300000L) + "-0500)\",\"Value\":" + (150 - 3 * k) + ",\"Trend\":\"FortyFiveUp\"}")) + "]";
+            var calls = new List<string>();
+            bool expire = false;
+            Func<HttpRequestMessage, HttpResponseMessage> respond = delegate(HttpRequestMessage request)
+            {
+                Check(request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri.StartsWith("https://shareous1.dexcom.com/ShareWebServices/Services/", StringComparison.Ordinal), "Share: HTTPS to the region's Share host only");
+                string path = request.RequestUri.AbsolutePath, body = request.Content.ReadAsStringAsync().Result;
+                calls.Add(path.Substring(path.LastIndexOf('/') + 1));
+                Check(!Uri.UnescapeDataString(request.RequestUri.AbsoluteUri).Contains("wörd") && !request.RequestUri.AbsoluteUri.Contains("parent"), "Share: login never in the URL");
+                if (path.EndsWith("AuthenticatePublisherAccount"))
+                {
+                    Check(body.Contains("\"accountName\":\"parent@example.com\"") && body.Contains("d89443d2-327c-4a6f-89e5-496bbb0317db"), "Share: account looked up by username with the outside-US application ID");
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("\"" + account + "\"") };
+                }
+                if (path.EndsWith("LoginPublisherAccountById"))
+                {
+                    Check(body.Contains("\"accountId\":\"" + account + "\"") && !body.Contains("accountName"), "Share: sign-in by account ID");
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("\"" + session + "\"") };
+                }
+                Check(path.EndsWith("Publisher/ReadPublisherLatestGlucoseValues") && request.RequestUri.Query == "?sessionId=" + session + "&minutes=1440&maxCount=" + SensorQuality.ReadingsNeeded, "Share: one read of the newest readings with the session");
+                if (expire) { expire = false; return new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("{\"Code\":\"SessionIdNotFound\",\"Message\":\"x\"}") }; }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(readings) };
+            };
+            using (var client = new DexcomShareClient("ous", login, null, new Stub { Respond = respond }))
+            {
+                var r = await client.FetchAsync(CancellationToken.None);
+                Check(r.Mgdl == 150 && r.Direction == "FortyFiveUp" && r.Time == DateTimeOffset.FromUnixTimeMilliseconds(t0 - 60000) && r.Delta == 3 && r.Forecast != null && r.Quality != null && !r.Quality.Flagged, "Share readings parsed (WT time, value, trend name) and analysed like Nightscout ones");
+                Check(client.AccountId == account && string.Join(",", calls) == "AuthenticatePublisherAccount,LoginPublisherAccountById,ReadPublisherLatestGlucoseValues", "Share: first poll looks up the account ID, signs in, reads");
+                calls.Clear(); await client.FetchAsync(CancellationToken.None);
+                Check(string.Join(",", calls) == "ReadPublisherLatestGlucoseValues", "Share: session reused, one request per poll");
+                calls.Clear(); expire = true; await client.FetchAsync(CancellationToken.None);
+                Check(string.Join(",", calls) == "ReadPublisherLatestGlucoseValues,LoginPublisherAccountById,ReadPublisherLatestGlucoseValues", "Share: expired session signs in again by ID and retries once");
+            }
+            calls.Clear();
+            using (var client = new DexcomShareClient("ous", login, account.ToUpperInvariant(), new Stub { Respond = respond }))
+            {
+                await client.FetchAsync(CancellationToken.None);
+                Check(string.Join(",", calls) == "LoginPublisherAccountById,ReadPublisherLatestGlucoseValues", "Share: a saved account ID skips the username lookup (works around refused lookups)");
+            }
+            Func<string, Stub> refusing = code => new Stub { Respond = delegate { return new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("{\"Code\":\"" + code + "\",\"Message\":\"no\"}") }; } };
+            foreach (string code in new[] { "AccountPasswordInvalid", "SSO_AuthenticateMaxAttemptsExceeed", "ServiceUnavailable" })
+            {
+                ShareException caught = null;
+                using (var client = new DexcomShareClient("us", login, null, refusing(code)))
+                    try { await client.FetchAsync(CancellationToken.None); } catch (ShareException ex) { caught = ex; }
+                Check(caught != null && caught.Code == code && caught.Auth == (code != "ServiceUnavailable") && caught.Locked == code.Contains("MaxAttempts"), "Share error " + code + " classified");
+            }
+            using (var client = new DexcomShareClient("us", login, null, new Stub { Respond = delegate { return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("\"00000000-0000-0000-0000-000000000000\"") }; } }))
+            {
+                bool refused = false;
+                try { await client.FetchAsync(CancellationToken.None); } catch (ShareException ex) { refused = ex.Auth; }
+                Check(refused && client.AccountId == null, "Share: the all-zero account ID counts as a refused sign-in");
+            }
+            Check(!new Settings { Server = "dexcom-share:us" }.ShowsInsulinRow() && new Settings { Server = "https://test.ns.gluroo.com" }.ShowsInsulinRow() && !new Settings { Server = "https://test.ns.gluroo.com", HideInsulin = true }.ShowsInsulinRow(), "Insulin row: optional, and never shown for Dexcom Share");
+            var policy = new PollPolicy();
+            int a = policy.AuthRefused(now), b = policy.AuthRefused(now), c = policy.AuthRefused(now);
+            Check(a == 15 && b == 30 && c == 60 && !policy.Unauthorized && policy.Next == now.AddMinutes(60), "Refused sign-ins wait 15, 30, 60 minutes instead of giving up at once");
+            Check(policy.AuthRefused(now) == 0 && policy.Unauthorized, "The fourth refusal in a row stops until the login is saved again");
+            policy = new PollPolicy(); policy.AuthRefused(now); policy.Success();
+            Check(policy.AuthFailures == 0 && RateRecord.From(new PollPolicy { AuthFailures = 2 }).ToPolicy().AuthFailures == 2, "A successful poll clears refusals; the count survives restart");
+            Check(DexcomShareClient.Parse("[]", now) == null && DexcomShareClient.Parse("[{\"WT\":\"Date(" + t0 + ")\",\"Value\":120,\"Trend\":4}]", now).Direction == "Flat", "Share: empty list is no reading; numeric trend from older servers");
+            Reject(delegate { DexcomShareClient.Parse("[{\"WT\":\"soon\",\"Value\":120}]", now); }, "Share: reading without a time rejected");
+            Check(DexcomShareClient.Parse("[{\"WT\":\"Date(" + (t0 + 600000) + ")\",\"Value\":99},{\"WT\":\"Date(" + t0 + ")\",\"Value\":120}]", now).Mgdl == 120, "Share: future-dated reading skipped");
+        }
+        private static async Task DexcomApiTests()
+        {
+            const string redirect = "http://127.0.0.1:53682/callback";
+            Check(DexcomApiClient.AuthorizeUrl("sandbox", "my id", redirect, "s1") == "https://sandbox-api.dexcom.com/v3/oauth2/login?client_id=my%20id&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback&response_type=code&scope=offline_access&state=s1"
+                && DexcomApiClient.Host("eu") == "https://api.dexcom.eu" && DexcomApiClient.Host("jp") == "https://api.dexcom.jp" && DexcomApiClient.Host("us") == "https://api.dexcom.com", "Dexcom API: sign-in URL and regional hosts");
+            foreach (string bad in new[] { "https://evil.test/callback", "http://127.0.0.1/callback", "http://127.0.0.1:53682/", "http://127.0.0.1:53682/cb?x=1", "http://192.168.1.5:53682/cb" })
+                Reject(delegate { DexcomApiClient.ValidateRedirect(bad); }, "Dexcom API: redirect " + bad + " refused (loopback with port and path only)");
+            string s1 = DexcomApiClient.NewState(), s2 = DexcomApiClient.NewState();
+            Check(s1 != s2 && System.Text.RegularExpressions.Regex.IsMatch(s1, @"\A[A-Za-z0-9_-]{32}\z"), "Dexcom API: fresh URL-safe state per sign-in");
+            var start = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
+            var windows = DexcomApiClient.Windows(start, start.AddDays(65));
+            Check(windows.Count == 3 && windows[0].Key == start && windows[2].Value == start.AddDays(65) && windows.All(w => (w.Value - w.Key).TotalDays <= 30) && windows[1].Key == windows[0].Value, "Dexcom API: history split into windows of at most 30 days");
+            Check(DexcomApiClient.EgvsPath(start, start.AddHours(1.5)) == "/v3/users/self/egvs?startDate=2026-11-01T00:00:00&endDate=2026-11-01T01:30:00", "Dexcom API: EGV query in UTC system time");
+            var seen = new List<string>();
+            var stub = new Stub { Respond = delegate(HttpRequestMessage request)
+            {
+                if (request.Method == HttpMethod.Post)
+                {
+                    string body = request.Content.ReadAsStringAsync().Result;
+                    Check(request.RequestUri.AbsoluteUri == "https://sandbox-api.dexcom.com/v3/oauth2/token" && request.Content.Headers.ContentType.MediaType == "application/x-www-form-urlencoded" && request.RequestUri.Query.Length == 0, "Dexcom API: token request is a form POST; nothing in the URL");
+                    seen.Add(body);
+                    if (body.Contains("code=used")) return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"invalid_grant\",\"error_description\":\"code used was rejected\"}") };
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"access_token\":\"AT1\",\"refresh_token\":\"RT2\",\"expires_in\":7200,\"token_type\":\"Bearer\"}") };
+                }
+                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/v3/users/self/egvs" && request.Headers.Authorization.Scheme == "Bearer" && request.Headers.Authorization.Parameter == "AT1" && !request.RequestUri.Query.Contains("AT1"), "Dexcom API: EGVs read with the bearer token, read-only GET");
+                seen.Add(request.RequestUri.Query);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"recordType\":\"egv\",\"records\":[{\"systemTime\":\"2026-11-20T10:05:00\",\"displayTime\":\"2026-11-20T05:05:00\",\"value\":118,\"trend\":\"fortyFiveDown\",\"unit\":\"mg/dL\"},{\"systemTime\":\"2026-11-20T10:00:00\",\"value\":null,\"trend\":\"none\"},{\"systemTime\":\"2026-11-20T09:55:00\",\"value\":124,\"trend\":\"unknown\"}]}") };
+            } };
+            using (var client = new DexcomApiClient("sandbox", "cid", "top-secret", redirect, stub))
+            {
+                var t = await client.ExchangeAsync("abc", CancellationToken.None);
+                Check(t.AccessToken == "AT1" && t.RefreshToken == "RT2" && t.ExpiresIn == 7200 && seen[0].Contains("grant_type=authorization_code") && seen[0].Contains("code=abc") && seen[0].Contains("client_secret=top-secret") && seen[0].Contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback"), "Dexcom API: code exchanged for tokens");
+                await client.RefreshAsync("RT2", CancellationToken.None);
+                Check(seen[1].Contains("grant_type=refresh_token") && seen[1].Contains("refresh_token=RT2") && !seen[1].Contains("code="), "Dexcom API: refresh form uses the refresh token");
+                DexcomApiException caught = null;
+                try { await client.ExchangeAsync("used", CancellationToken.None); } catch (DexcomApiException ex) { caught = ex; }
+                Check(caught != null && caught.Error == "invalid_grant" && caught.StatusCode == 400 && !caught.Message.Contains("rejected"), "Dexcom API: OAuth error named, description not kept");
+                seen.Clear();
+                var list = await client.FetchEgvsAsync("AT1", start, start.AddDays(45), CancellationToken.None);
+                Check(seen.Count == 2 && list.Count == 2 && list[0].Mgdl == 118 && list[0].Direction == "FortyFiveDown" && list[0].Time == new DateTimeOffset(2026, 11, 20, 10, 5, 0, TimeSpan.Zero) && list[1].Direction == null,
+                    "Dexcom API: two windows, duplicates merged, null values skipped, systemTime read as UTC, trends mapped");
+            }
+            Reject(delegate { DexcomApiClient.ParseEgvs("[]"); }, "Dexcom API: unexpected EGV shape rejected");
+            Reject(delegate { new DexcomApiClient("us", "cid", "", redirect).Dispose(); }, "Dexcom API: no client secret, no client");
+            var q = DexcomApiClient.Query("?code=a%2Bb&state=x+y&code=second");
+            Check(q["code"] == "a+b" && q["state"] == "x y", "Dexcom API: redirect query decoded, first value wins");
+            int port;
+            var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0); probe.Start(); port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
+            var uri = new Uri("http://127.0.0.1:" + port + "/callback");
+            var wait = DexcomApiClient.WaitForCodeAsync(uri, "st8", TimeSpan.FromSeconds(20));
+            using (var browser = new HttpClient())
+            {
+                var miss = await browser.GetAsync("http://127.0.0.1:" + port + "/favicon.ico");
+                var hit = await browser.GetAsync("http://127.0.0.1:" + port + "/callback?code=C0DE&state=st8");
+                Check(miss.StatusCode == HttpStatusCode.NotFound && hit.IsSuccessStatusCode && await wait == "C0DE", "Dexcom API: loopback redirect returns the code; other paths ignored");
+            }
+            wait = DexcomApiClient.WaitForCodeAsync(uri, "st8", TimeSpan.FromSeconds(20));
+            using (var browser = new HttpClient())
+            {
+                await browser.GetAsync("http://127.0.0.1:" + port + "/callback?code=C0DE&state=forged");
+                bool refused = false;
+                try { await wait; } catch (InvalidOperationException) { refused = true; }
+                Check(refused, "Dexcom API: an answer with the wrong state is refused");
+            }
+        }
         private static async Task HttpTests(string header)
         {
             var stub = new Stub { Respond = delegate(HttpRequestMessage request)
             {
-                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsoluteUri == "https://test.ns.gluroo.com/api/v1/entries.json?count=6", "Read-only documented JSON endpoint");
+                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsoluteUri == "https://test.ns.gluroo.com/api/v1/entries.json?count=" + GlurooClient.FetchCount, "Read-only documented JSON endpoint");
                 Check(string.Join("", request.Headers.GetValues("api-secret")) == header && !request.RequestUri.Query.Contains(header), "Credential sent only in api-secret header");
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[{\"sgv\":123,\"dateString\":\"2026-10-15T00:00:00Z\",\"trend\":4}]") };
             } };
             using (var client = new GlurooClient(stub)) Check((await client.FetchAsync("https://test.ns.gluroo.com", header, CancellationToken.None)).Mgdl == 123, "HTTP parsing integration");
             var tokenStub = new Stub { Respond = delegate(HttpRequestMessage request)
             {
-                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsoluteUri == "https://ns.example.org/cgm/api/v1/entries.json?count=6" && request.RequestUri.Query.IndexOf("readable", StringComparison.Ordinal) < 0, "Nightscout site under a path: same read-only endpoint, token not in the URL");
+                Check(request.Method == HttpMethod.Get && request.RequestUri.AbsoluteUri == "https://ns.example.org/cgm/api/v1/entries.json?count=" + GlurooClient.FetchCount && request.RequestUri.Query.IndexOf("readable", StringComparison.Ordinal) < 0, "Nightscout site under a path: same read-only endpoint, token not in the URL");
                 Check(request.Headers.Authorization != null && request.Headers.Authorization.Scheme == "Bearer" && request.Headers.Authorization.Parameter == "readable-0123456789abcdef" && !request.Headers.Contains("api-secret"), "Access token sent as a bearer token, without an api-secret header");
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[{\"sgv\":124,\"dateString\":\"2026-10-15T00:00:00Z\",\"trend\":4}]") };
             } };
@@ -552,6 +713,45 @@ namespace N8
                 Check(refused.Length == 0 && denied.Refused == 1, "Metrics endpoint sends nothing to an address not on the allow list");
             }
         }
+        /// <summary>--ui-preview: draws the Settings connection tab (both sources) and each setup-wizard page to PNG files, off screen. No requests.</summary>
+        public static int UiPreview(string[] args)
+        {
+            string folder = Folder(args);
+            Func<Form, string, bool> snap = delegate(Form form, string name)
+            {
+                form.Refresh();
+                using (var bitmap = new Bitmap(form.Width, form.Height)) { form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size)); bitmap.Save(Path.Combine(folder, name), ImageFormat.Png); }
+                return true;
+            };
+            using (var app = new OverlayApp(Path.Combine(folder, "ui-profile"), true, true))
+            {
+                using (var settings = new SettingsWindow(app) { StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ShowInTaskbar = false })
+                {
+                    settings.Show(); snap(settings, "ui-settings-nightscout.png");
+                    foreach (Control parent in settings.Controls)
+                    {
+                        var tabs = parent as TabControl;
+                        if (tabs == null) continue;
+                        foreach (Control c in tabs.TabPages[0].Controls)
+                        {
+                            var box = c as ComboBox;
+                            if (box != null && box.Items.Count == 4 && (string)box.Items[0] == "Gluroo or Nightscout") { box.SelectedIndex = 1; snap(settings, "ui-settings-share.png"); }
+                        }
+                    }
+                }
+                using (var wizard = new SetupWizard(app) { StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ShowInTaskbar = false })
+                {
+                    wizard.Show();
+                    wizard.PreviewPage(0, false, null); snap(wizard, "ui-wizard-0.png");
+                    wizard.PreviewPage(1, false, null); snap(wizard, "ui-wizard-1-gluroo.png");
+                    wizard.PreviewPage(1, true, null); snap(wizard, "ui-wizard-1-share.png");
+                    wizard.PreviewPage(2, true, null); snap(wizard, "ui-wizard-2.png");
+                    wizard.PreviewPage(3, true, "Connected to Dexcom Share.\n\nNewest reading: 112 mg/dL →, 2m ago.\n\nCompare it with the CGM app. If it matches, press Finish."); snap(wizard, "ui-wizard-3.png");
+                }
+                app.ExitThread();
+            }
+            return 0;
+        }
         private static string RawGet(int port, string path)
         {
             using (var client = new System.Net.Sockets.TcpClient())
@@ -619,6 +819,14 @@ namespace N8
                                 {
                                     tabs.SelectedIndex = tab; settings.Refresh();
                                     using (var bitmap = new Bitmap(settings.Width, settings.Height)) { settings.DrawToBitmap(bitmap, new Rectangle(Point.Empty, settings.Size)); bitmap.Save(Path.Combine(folder, "settings-" + tab + ".png")); }
+                                    if (tab == 0) foreach (Control c in tabs.TabPages[0].Controls)
+                                    {
+                                        var box = c as ComboBox;
+                                        if (box == null || box.Items.Count != 4 || (string)box.Items[0] != "Gluroo or Nightscout") continue;
+                                        box.SelectedIndex = 1; settings.Refresh();
+                                        using (var bitmap = new Bitmap(settings.Width, settings.Height)) { settings.DrawToBitmap(bitmap, new Rectangle(Point.Empty, settings.Size)); bitmap.Save(Path.Combine(folder, "settings-0-share.png")); }
+                                        box.SelectedIndex = 0; settings.Refresh();
+                                    }
                                 }
                             }
                             saveButton.PerformClick();

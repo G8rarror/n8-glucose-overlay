@@ -45,7 +45,7 @@ namespace N8
         private async Task AutoRefitAsync()
         {
             var now = DateTimeOffset.UtcNow;
-            if (!Config.AutoRefit || Demo || fitting || exiting || header == null || string.IsNullOrEmpty(Config.Server) || policy.Unauthorized) return;
+            if (!Config.AutoRefit || Demo || fitting || exiting || header == null || string.IsNullOrEmpty(Config.Server) || IsShare || policy.Unauthorized) return;
             if (policy.Next - now > TimeSpan.FromMinutes(20) || now - autoAttempt < TimeSpan.FromDays(1)) return;
             var current = LearnedEstimate.Current;
             if (!ModelFitter.RefitDue(now, current == null ? null : current.Fitted, AutoRefitLog.LastCheck(root))) return;
@@ -85,6 +85,7 @@ namespace N8
         {
             if (fitting) return;
             if (Demo || header == null || string.IsNullOrEmpty(Config.Server)) { MessageBox.Show("Connect to Nightscout or Gluroo in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (IsShare) { MessageBox.Show("Fitting needs weeks of readings, and Dexcom Share only keeps the last 24 hours.\n\nThe built-in damped trend stays in use. To fit, connect a Nightscout or Gluroo site that holds this person's history.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             if (policy.Unauthorized) { MessageBox.Show("The site rejected the saved credential. Update it in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             if (MessageBox.Show("N8 will download the last " + GlurooClient.FitDays + " days of CGM readings from " + Source + " (one request, a few MB), fit the 20-minute estimate to them on this PC, " +
                 "and show how it scores on weeks it was not fitted on before you decide to use it.\n\nNothing is uploaded and the downloaded readings are not kept. Low and high notices are not affected.\n\nContinue?",
@@ -128,11 +129,12 @@ namespace N8
             forecastLog = new ForecastLog(dataRoot);
             store = new SettingsStore(dataRoot); ratesPath = Path.Combine(dataRoot, "request-limits.json");
             string startupError = null;
+            bool firstRun = !File.Exists(store.FilePath);
             try { Config = store.Load(); }
             catch (Exception) { Config = new Settings(); startupError = "Saved settings could not be read. Re-enter your connection in Settings."; }
             rates = LoadRates();
             Demo = demo;
-            try { if (!string.IsNullOrEmpty(Config.ProtectedCredential)) { header = Credentials.Unprotect(Config.ProtectedCredential); Credentials.ValidateServer(Config.Server); } }
+            try { if (!string.IsNullOrEmpty(Config.ProtectedCredential)) { header = Credentials.Unprotect(Config.ProtectedCredential); Credentials.ValidateSource(Config.Server); if (Credentials.IsShare(Config.Server) != Credentials.IsShareCredential(header)) throw new ArgumentException(); } }
             catch (Exception) { header = null; startupError = "Saved credentials could not be opened. Enter them again in Settings."; }
             policy = PolicyFor(Config.Server);
             TrayIcon = MakeIcon();
@@ -143,6 +145,7 @@ namespace N8
             var title = menu.Items.Add("N8 Glucose Overlay"); title.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Settings…", null, delegate { OpenSettings(); });
+            menu.Items.Add("Setup wizard…", null, delegate { OpenSetup(); });
             visibility = new ToolStripMenuItem("Hide overlay    Ctrl+Alt+H", null, delegate { ToggleVisibility(); }); menu.Items.Add(visibility);
             lockMenu = new ToolStripMenuItem("Click-through locked    Ctrl+Alt+G", null, delegate { ToggleLock(); }); menu.Items.Add(lockMenu);
             menu.Items.Add("Move to primary display", null, delegate
@@ -185,7 +188,7 @@ namespace N8
             timer.Start();
             RestartMetrics();
             if (startupError != null && !quiet) MessageBox.Show(startupError, "N8 Glucose Overlay", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            if (!Demo && header == null && !quiet) OpenSettings();
+            if (!Demo && header == null && !quiet) { if (firstRun) OpenSetup(); else OpenSettings(); }
         }
         private Dictionary<string, RateRecord> LoadRates() { return RateFile.Load(ratesPath, Config.Server); }
         private PollPolicy PolicyFor(string server)
@@ -206,11 +209,15 @@ namespace N8
             bool hostChanged = next.Server != Config.Server;
             bool connectionChanged = hostChanged || nextHeader != header;
             bool modeChanged = Demo != demo;
+            if (Credentials.IsShare(next.Server) != (nextHeader != null && Credentials.IsShareCredential(nextHeader)) && nextHeader != null) throw new ArgumentException("Enter the login for this source.");
+            // A different login or region may be a different account: look its ID up again.
+            if (connectionChanged && next.ShareAccountId == Config.ShareAccountId) next.ShareAccountId = null;
             // Save first; failed writes leave the running configuration intact.
             store.Save(next);
             generation++; request.Cancel(); request.Dispose(); request = new CancellationTokenSource();
             if (hostChanged) policy = PolicyFor(next.Server);
-            if (connectionChanged) policy.Unauthorized = false;
+            if (connectionChanged || next.ProtectedCredential != Config.ProtectedCredential) { policy.Unauthorized = false; policy.AuthFailures = 0; }
+            if (connectionChanged && share != null) { share.Dispose(); share = null; }
             Config = next; header = nextHeader; Demo = demo;
             if (connectionChanged || modeChanged) Overlay.State = new DisplayState { Demo = demo };
             try { SaveRates(); }
@@ -252,7 +259,7 @@ namespace N8
                 Overlay.State.Demo = true; Overlay.State.Status = "SIMULATED · no connection to Nightscout"; Overlay.State.Error = false;
             }
             else if (header == null) { Overlay.State.Status = "Open tray Settings to connect"; }
-            else if (policy.Unauthorized) { Overlay.State.Status = "Authentication failed · update credentials"; Overlay.State.Error = true; }
+            else if (policy.Unauthorized) { Overlay.State.Status = IsShare ? "Dexcom sign-in stopped · save the login in Settings" : "Authentication failed · update credentials"; Overlay.State.Error = true; }
             else if (!busy && policy.CanPoll(now))
             {
                 busy = true;
@@ -263,8 +270,9 @@ namespace N8
                     // Persist the interval before sending, including across restart.
                     SaveRates();
                     Overlay.State.Status = "Connecting to " + Source + "…";
-                    var reading = await client.FetchAsync(Config.Server, header, request.Token);
+                    var reading = IsShare ? await ShareClient().FetchAsync(request.Token) : await client.FetchAsync(Config.Server, header, request.Token);
                     if (exiting || generation != currentGeneration) return;
+                    if (IsShare && share.AccountId != Config.ShareAccountId) { Config.ShareAccountId = share.AccountId; SavePosition(); }
                     // Arrival time is only meaningful when this PC was already polling; after start-up or sleep it would measure the gap instead.
                     if (reading != null && now - previousPoll <= TimeSpan.FromMinutes(10)) reading.Seen = DateTimeOffset.UtcNow;
                     previousPoll = now;
@@ -276,6 +284,20 @@ namespace N8
                 catch (OperationCanceledException)
                 {
                     if (!exiting && generation == currentGeneration) Failure(0, "Connection timed out · retry scheduled");
+                }
+                catch (ShareException ex)
+                {
+                    if (!exiting && generation == currentGeneration)
+                    {
+                        Overlay.State.Error = true;
+                        if (ex.Locked) { policy.Unauthorized = true; Overlay.State.Status = "Dexcom paused sign-ins · wait, then save Settings"; }
+                        else if (ex.Auth)
+                        {
+                            int wait = policy.AuthRefused(DateTimeOffset.UtcNow);
+                            Overlay.State.Status = wait == 0 ? "Dexcom sign-in refused · update the login" : "Dexcom sign-in refused · retry in " + wait + "m";
+                        }
+                        else Failure(0, "Dexcom Share unavailable · retry scheduled");
+                    }
                 }
                 catch (ApiException ex)
                 {
@@ -300,7 +322,7 @@ namespace N8
                     }
                 }
             }
-            else if (!busy && Overlay.State.Reading == null && !policy.Unauthorized)
+            else if (!busy && Overlay.State.Reading == null && !policy.Unauthorized && policy.AuthFailures == 0)
                 Overlay.State.Status = "Next request " + policy.Next.ToLocalTime().ToString("HH:mm:ss") + " · request interval protected";
             if (!exiting)
             {
@@ -337,6 +359,24 @@ namespace N8
             }
         }
         private string Source { get { return Credentials.SourceName(Config.Server); } }
+        private bool IsShare { get { return Credentials.IsShare(Config.Server); } }
+        private DexcomShareClient share;
+        /// <summary>One Share client per saved login, so its session is reused between polls.</summary>
+        private DexcomShareClient ShareClient()
+        {
+            if (share == null) share = new DexcomShareClient(Credentials.ShareRegion(Config.Server), header, Config.ShareAccountId);
+            return share;
+        }
+        /// <summary>The saved Dexcom username, for the Settings window; null for other sources.</summary>
+        public string ShareUsername
+        {
+            get
+            {
+                if (header == null || !Credentials.IsShareCredential(header)) return null;
+                string u, p;
+                try { Credentials.ShareLogin(header, out u, out p); return u; } catch (ArgumentException) { return null; }
+            }
+        }
         private void Failure(int status, string message)
         {
             policy.Fail(status, DateTimeOffset.UtcNow); Overlay.State.Error = true; Overlay.State.Status = message;
@@ -345,6 +385,8 @@ namespace N8
         private async Task RefreshIobAsync(int currentGeneration)
         {
             var known = Overlay.State.Insulin;
+            // Dexcom Share carries glucose only; a hidden insulin row needs no IOB or pump requests either.
+            if (!Config.ShowsInsulinRow()) { Overlay.State.Insulin = null; return; }
             if (known != null && DateTimeOffset.UtcNow - known.Fetched < TimeSpan.FromSeconds(IobPollSeconds - 5)) return;
             try
             {
@@ -390,6 +432,29 @@ namespace N8
             if (settingsWindow == null || settingsWindow.IsDisposed) settingsWindow = new SettingsWindow(this);
             settingsWindow.Show(); settingsWindow.Activate();
         }
+        private SetupWizard setupWizard;
+        public void OpenSetup()
+        {
+            if (setupWizard == null || setupWizard.IsDisposed) setupWizard = new SetupWizard(this);
+            setupWizard.Show(); setupWizard.Activate();
+        }
+        /// <summary>
+        /// Saves what the setup wizard tested and shows its reading at once. The test read counts as this poll, so the next
+        /// request waits for the usual interval; a Share session from the test is kept, so it does not sign in again.
+        /// </summary>
+        public void FinishSetup(Settings next, Reading reading, DexcomShareClient testedShare)
+        {
+            ApplySettings(next, false);
+            if (testedShare != null && IsShare) { if (share != null) share.Dispose(); share = testedShare; }
+            else if (testedShare != null) testedShare.Dispose();
+            var now = DateTimeOffset.UtcNow;
+            policy.Begin(now, Config.PollSeconds); policy.Success();
+            Overlay.State.Accept(reading, Source);
+            policy.Schedule(now, reading.Time, Config.PollSeconds);
+            try { SaveRates(); } catch (Exception) { }
+            Overlay.Render();
+            if (settingsWindow != null && !settingsWindow.IsDisposed) settingsWindow.Close();
+        }
         public static Icon MakeIcon()
         {
             using (var bitmap = new Bitmap(32, 32))
@@ -412,8 +477,9 @@ namespace N8
             SystemEvents.DisplaySettingsChanged -= DisplayChanged;
             if (metrics != null) { metrics.Dispose(); metrics = null; }
             if (settingsWindow != null) settingsWindow.Dispose();
+            if (setupWizard != null) setupWizard.Dispose();
             tray.Visible = false; tray.ContextMenuStrip.Dispose(); tray.Dispose();
-            Overlay.Dispose(); TrayIcon.Dispose(); client.Dispose(); request.Dispose();
+            Overlay.Dispose(); TrayIcon.Dispose(); client.Dispose(); if (share != null) share.Dispose(); request.Dispose();
             base.ExitThreadCore();
         }
     }

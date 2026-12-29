@@ -42,6 +42,13 @@ namespace N8
             string folder = o >= 0 && o + 1 < args.Length ? args[o + 1] : Path.GetDirectoryName(Path.GetFullPath(file));
             var current = FittedModelStore.Load(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "N8GlucoseOverlay"));
             var result = ModelFitter.Fit(Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5)), current);
+            File.WriteAllText(Path.Combine(folder, "fit-report.txt"), FitText(result, current), new UTF8Encoding(false));
+            return result.Usable ? 0 : 1;
+        }
+
+        /// <summary>The fit report with its numbers; shared by --fit and --dexcom-api-fit.</summary>
+        internal static string FitText(ModelFitter.Result result, FittedModel current)
+        {
             var b = new StringBuilder(ModelFitter.Report(result, false));
             b.AppendLine("Automatic refit would: " + ModelFitter.Decide(result, current));
             if (result.Model != null)
@@ -57,8 +64,7 @@ namespace N8
                         b.AppendLine(s.Minutes + " min fit: miss " + s.FittedMiss.ToString("0.00", CultureInfo.InvariantCulture) + " vs damped " + s.DampedMiss.ToString("0.00", CultureInfo.InvariantCulture) +
                             "; coefficients " + string.Join(" ", s.Coefficients.Select(x => x.ToString("+0.0000;-0.0000", CultureInfo.InvariantCulture))));
             }
-            File.WriteAllText(Path.Combine(folder, "fit-report.txt"), b.ToString(), new UTF8Encoding(false));
-            return result.Usable ? 0 : 1;
+            return b.ToString();
         }
 
         static List<Variant> Variants()
