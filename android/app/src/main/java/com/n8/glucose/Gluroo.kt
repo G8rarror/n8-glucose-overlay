@@ -23,7 +23,7 @@ object Gluroo {
     const val HISTORY_COUNT = 6
     /** Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header. */
     const val TOKEN_PREFIX = "token:"
-    private const val USER_AGENT = "N8GlucoseAndroid/1.5.0"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.6.0"
 
     /**
      * Any HTTPS Nightscout site, optionally on another port or under a path. Never plain HTTP, user info, a query,
@@ -82,6 +82,10 @@ object Gluroo {
 
     /** Insulin on board as the site reports it, or null if it reports none. */
     fun iob(server: String, header: String): Double? = parseIob(get(server, header, "/api/v1/devicestatus.json?count=1"))
+
+    /** Newest pump basal/bolus time on the site, for the "Pump data late" notice. One small GET (5 records). */
+    fun pumpTime(server: String, header: String, now: Long): Long? =
+        PumpAlert.newestPumpTreatment(get(server, header, "/api/v1/treatments.json?count=5"), now)
 
     /** Gluroo: glurooIob. Loop: loop.iob.iob. AndroidAPS, Trio and OpenAPS: openaps.iob.iob (an object, or a list whose first entry is now). */
     fun parseIob(json: String): Double? {

@@ -19,7 +19,8 @@ import java.util.concurrent.Executors
 
 /**
  * Keeps the widget and its notification current. Polls the Nightscout site only while the screen is on (nobody can see
- * the widget otherwise), and right away when the screen turns on. Read-only; never alerts.
+ * the widget otherwise), and right away when the screen turns on. Read-only; never alarms. The only other notification is the
+ * optional "Pump data late" notice (PumpNotice), checked with the insulin on board and, with the screen off, by PumpCheckJob.
  */
 class GlucoseService : Service() {
     companion object {
@@ -32,7 +33,10 @@ class GlucoseService : Service() {
             if (Store.header(c) == null || Store.server(c) == null) return
             try { c.startForegroundService(Intent(c, GlucoseService::class.java)) } catch (e: Exception) { /* background start not allowed now; the app or boot will start it */ }
         }
-        fun stop(c: Context) = c.stopService(Intent(c, GlucoseService::class.java))
+        fun stop(c: Context): Boolean {
+            PumpCheckJob.cancel(c); PumpNotice.clear(c)
+            return c.stopService(Intent(c, GlucoseService::class.java))
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -74,6 +78,7 @@ class GlucoseService : Service() {
         else startForeground(NOTIFICATION_ID, notification)
         if (Store.header(this) == null) { stopSelf(); return START_NOT_STICKY }
         policy = Store.loadPolicy(this)
+        try { PumpCheckJob.schedule(this) } catch (e: Exception) { }
         if (getSystemService(PowerManager::class.java).isInteractive) startTicking()
         return START_STICKY
     }
@@ -138,7 +143,13 @@ class GlucoseService : Service() {
                     try { next = next.with(iob = Gluroo.iob(server, header), iobTime = System.currentTimeMillis()) }
                     catch (e: ApiException) { if (e.status == 429) { policy.fail(429, after); next = next.with(status = "Daily API limit · paused until 00:00 UTC", error = true) } }
                     catch (e: Exception) { /* IOB is optional; glucose is unaffected */ }
+                    if (PumpNotice.active(this) && !next.error) {
+                        try { Store.savePumpCheck(this, Gluroo.pumpTime(server, header, System.currentTimeMillis()), System.currentTimeMillis()) }
+                        catch (e: ApiException) { if (e.status == 429) { policy.fail(429, after); next = next.with(status = "Daily API limit · paused until 00:00 UTC", error = true) } }
+                        catch (e: Exception) { /* the notice needs a fresh check; a failed one never reads as late pump data */ }
+                    }
                 }
+                if (!isShare) try { PumpNotice.evaluate(this, !next.error) } catch (e: Exception) { }
             } catch (e: ShareException) {
                 val now2 = System.currentTimeMillis()
                 next = next.with(error = true, status = when {

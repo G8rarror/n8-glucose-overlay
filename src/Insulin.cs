@@ -146,4 +146,48 @@ namespace N8
             }
         }
     }
+
+    /// <summary>
+    /// "Pump data late" notice: says once when no new pump data has arrived for a while, so insulin on board is not silently
+    /// out of date. A notification, not an alarm; it says nothing about dosing. Same rules as PumpAlert in the Android app.
+    /// Thresholds from 22 days of this household's tconnectsync logs: the exact age (local log) passed 90 minutes about once
+    /// in 4-5 days, always a real stall. The approximate age (newest pump treatment on the site) runs up to ~30 minutes older,
+    /// because steady basal records are that far apart; at 90 minutes it would have fired about 3 times a day, at 90 + 30 about
+    /// as often as the exact age at 90. So the approximate age gets ApproxExtraMinutes more.
+    /// </summary>
+    public sealed class PumpAlert
+    {
+        public const int DefaultMinutes = 90;
+        public const int ApproxExtraMinutes = 30;
+        public const int NightStartHour = 22, NightEndHour = 7;
+        /// <summary>The pump time must have been checked this recently, so a failed refresh never reads as late pump data.</summary>
+        public const int CheckedWithinMinutes = 20;
+        private bool told;
+
+        public static bool IsNight(int localHour) { return localHour >= NightStartHour || localHour < NightEndHour; }
+        public static int Limit(int minutes, bool approx) { return minutes + (approx ? ApproxExtraMinutes : 0); }
+
+        /// <summary>
+        /// Minutes since the newest pump data when the notice should show now, else null. Shows once per late spell: it rearms when
+        /// the age drops below the limit (new data) or the notice is turned off. Overnight (unless atNight) it waits, then shows at 07:00
+        /// if still late. checkedAt: when the pump time was last read successfully; connected: glucose polling is working.
+        /// </summary>
+        public int? Check(DateTimeOffset now, int localHour, DateTimeOffset? pumpData, bool approx, DateTimeOffset? checkedAt, bool connected, int minutes, bool atNight)
+        {
+            if (minutes <= 0 || pumpData == null) { told = false; return null; }
+            double age = (now - pumpData.Value).TotalMinutes;
+            if (age < Limit(minutes, approx)) { told = false; return null; }
+            if (told || !connected || checkedAt == null || now - checkedAt.Value > TimeSpan.FromMinutes(CheckedWithinMinutes)) return null;
+            if (!atNight && IsNight(localHour)) return null;
+            told = true;
+            return (int)age;
+        }
+
+        public static string Message(int ageMinutes, bool approx)
+        {
+            string age = ageMinutes >= 60 ? (ageMinutes / 60) + " h " + (ageMinutes % 60) + " m" : ageMinutes + " m";
+            return "No new pump data for " + (approx ? "about " : "") + age + ", so insulin on board may be missing recent doses. " +
+                "Check that the pump's phone app (for Tandem, the Mobi or t:slim app) is open and connected.";
+        }
+    }
 }

@@ -233,6 +233,9 @@ namespace N8
                 var odd = new Settings { EstimateMinutes = 7 }; odd.Validate();
                 var zero = new Settings { EstimateMinutes = 0 }; zero.Validate();
                 Check(new Settings().EstimateMinutes == 20 && keeps10 && oldDefaults20 && odd.EstimateMinutes == 20 && zero.EstimateMinutes == 20, "Estimate horizon setting: default 20, saved choice kept, older or invalid settings fall back to 20");
+                var oldPump = horizonStore.Load(); var offPump = new Settings { PumpAlertMinutes = -1 }; offPump.Validate(); var oddPump = new Settings { PumpAlertMinutes = 45 }; oddPump.Validate();
+                Check(new Settings().PumpAlertMinutes == 90 && oldPump.PumpAlertMinutes == 90 && !oldPump.PumpAlertAtNight && offPump.PumpAlertMinutes == -1 && oddPump.PumpAlertMinutes == 90,
+                    "Pump data late notice: on at 90 minutes for new and earlier settings, off kept, held overnight by default");
                 var now = new DateTimeOffset(2026, 10, 15, 18, 0, 0, TimeSpan.Zero);
                 const long ms = 1792086900000; // 2026-10-15 17:55 UTC
                 string sample = "[{\"sgv\":142,\"date\":" + ms + ",\"direction\":\"Flat\",\"trend\":1,\"type\":\"sgv\",\"device\":\"gluroo\"}]";
@@ -386,6 +389,25 @@ namespace N8
                     "{\"eventType\":\"Combo Bolus\",\"created_at\":\"2026-10-15T17:20:00Z\",\"enteredBy\":\"System\"}]";
                 Check(PumpSync.NewestPumpTreatment(glurooPump, now) == new DateTimeOffset(2026, 10, 15, 17, 38, 50, TimeSpan.Zero), "Gluroo fallback uses newest pump basal/bolus, ignores hand-entered records");
                 Check(PumpSync.NewestPumpTreatment("[]", now) == null, "No pump treatments means unknown pump data age");
+                {
+                    var alert = new PumpAlert();
+                    var pumpAt = now.AddMinutes(-95);
+                    Check(alert.Check(now, 12, now.AddMinutes(-89), false, now, true, 90, false) == null, "Pump notice: quiet under 90 minutes");
+                    Check(alert.Check(now, 12, pumpAt, true, now, true, 90, false) == null, "Pump notice: approximate age (site treatments) waits 30 minutes longer");
+                    Check(alert.Check(now, 12, pumpAt, false, now.AddMinutes(-21), true, 90, false) == null && alert.Check(now, 12, pumpAt, false, now, false, 90, false) == null,
+                        "Pump notice: never on a stale pump check or a failing connection");
+                    Check(alert.Check(now, 12, pumpAt, false, now, true, -1, false) == null, "Pump notice: off means off");
+                    Check(alert.Check(now, 23, pumpAt, false, now, true, 90, false) == null && alert.Check(now, 6, pumpAt, false, now, true, 90, false) == null, "Pump notice: held 22:00-07:00 by default");
+                    Check(alert.Check(now, 7, pumpAt, false, now, true, 90, false) == 95, "Pump notice: shows at 07:00 when still late");
+                    Check(alert.Check(now.AddMinutes(5), 7, pumpAt, false, now.AddMinutes(5), true, 90, false) == null, "Pump notice: once per late spell");
+                    Check(alert.Check(now, 7, now.AddMinutes(-10), false, now, true, 90, false) == null && alert.Check(now.AddMinutes(100), 9, now.AddMinutes(-10), false, now.AddMinutes(100), true, 90, false) == 110,
+                        "Pump notice: rearms after new pump data");
+                    Check(new PumpAlert().Check(now, 2, pumpAt, false, now, true, 90, true) == 95, "Pump notice: overnight when chosen");
+                    Check(new PumpAlert().Check(now, 12, now.AddMinutes(-121), true, now, true, 90, false) == 121 && new PumpAlert().Check(now, 12, null, false, now, true, 90, false) == null,
+                        "Pump notice: approximate age at 120 minutes; unknown pump time never alerts");
+                    string text = PumpAlert.Message(95, true);
+                    Check(text.Contains("about 1 h 35 m") && !text.Contains("bolus") && !text.Contains("dose ") && !text.Contains("units"), "Pump notice text: age, no dosing advice");
+                }
                 reading.Time = now.AddMinutes(-10);
                 Check(reading.IsStale(now, 10) && !reading.IsStale(now.AddSeconds(-1), 10), "Staleness boundary uses reading time");
                 Check(OverlayWindow.Age(TimeSpan.FromSeconds(-1)) == "Clock ahead", "Future clock discrepancy made visible");

@@ -31,6 +31,11 @@
                 android:value="Keeps a home-screen glucose widget current while the screen is on (read-only Nightscout client)." />
         </service>
 
+        <service
+            android:name=".PumpCheckJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver android:name=".GlucoseWidget" android:exported="false">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />

@@ -37,15 +37,21 @@ namespace N8
         /// <summary>Hide the insulin row (IOB and pump-data age). Off by default; the row is always hidden for Dexcom Share, which has no insulin data.</summary>
         public bool HideInsulin { get; set; }
         public bool ShowsInsulinRow() { return !HideInsulin && !Credentials.IsShare(Server); }
+        /// <summary>Minutes without new pump data before the "pump data late" tray notice (see PumpAlert); -1 is off, 0 (settings saved before 1.8.0) means the default.</summary>
+        public int PumpAlertMinutes { get; set; }
+        public static readonly int[] PumpAlertChoices = { 90, 120, 180 };
+        /// <summary>Also show the pump-data notice between 22:00 and 07:00. Off by default: overnight it waits until 07:00.</summary>
+        public bool PumpAlertAtNight { get; set; }
         public Settings()
         {
             X = 40; Y = 40; ScalePercent = 100; PanelOpacity = 78;
-            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102; EstimateMinutes = 20; AutoRefit = true;
+            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102; EstimateMinutes = 20; AutoRefit = true; PumpAlertMinutes = PumpAlert.DefaultMinutes;
         }
         public void Validate()
         {
             // Settings saved before 1.5.0 have no EstimateMinutes (0); anything unexpected falls back to 20.
             if (Array.IndexOf(EstimateChoices, EstimateMinutes) < 0) EstimateMinutes = Reading.ForecastMinutes;
+            if (PumpAlertMinutes != -1 && Array.IndexOf(PumpAlertChoices, PumpAlertMinutes) < 0) PumpAlertMinutes = PumpAlert.DefaultMinutes;
             ScalePercent = Math.Max(75, Math.Min(200, ScalePercent));
             PanelOpacity = Math.Max(0, Math.Min(95, PanelOpacity));
             StaleMinutes = Math.Max(5, Math.Min(30, StaleMinutes));

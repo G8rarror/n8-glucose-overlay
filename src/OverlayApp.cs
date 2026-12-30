@@ -36,7 +36,10 @@ namespace N8
         private readonly bool quiet;
         private readonly ForecastLog forecastLog;
         private readonly string root;
-        private readonly ToolStripMenuItem fitMenu, unfitMenu, autoFitMenu, horizonMenu;
+        private readonly ToolStripMenuItem fitMenu, unfitMenu, autoFitMenu, horizonMenu, pumpAlertMenu, pumpAtNightMenu;
+        private readonly PumpAlert pumpAlert = new PumpAlert();
+        /// <summary>When the pump-data time was last read successfully (local log or the site's treatments).</summary>
+        private DateTimeOffset? pumpChecked;
         private bool fitting;
         private DateTimeOffset autoAttempt = DateTimeOffset.MinValue;
         private readonly LocalHistory history;
@@ -242,6 +245,19 @@ namespace N8
             });
             menu.Items.Add(autoFitMenu);
             menu.Items.Add("Import Dexcom Clarity export…", null, async delegate { await ImportClarityAsync(); });
+            pumpAlertMenu = new ToolStripMenuItem("Pump data late notice");
+            foreach (int choice in new[] { -1 }.Concat(Settings.PumpAlertChoices))
+            {
+                int minutes = choice;
+                pumpAlertMenu.DropDownItems.Add(new ToolStripMenuItem(minutes < 0 ? "Off" : "After " + (minutes % 60 == 0 ? minutes / 60 + " hours" : minutes + " minutes"), null, delegate
+                {
+                    Config.PumpAlertMinutes = minutes; SavePosition(); UpdateMenus();
+                }) { Tag = minutes });
+            }
+            pumpAlertMenu.DropDownItems.Add(new ToolStripSeparator());
+            pumpAtNightMenu = new ToolStripMenuItem("Also overnight (22:00-07:00)", null, delegate { Config.PumpAlertAtNight = !Config.PumpAlertAtNight; SavePosition(); UpdateMenus(); });
+            pumpAlertMenu.DropDownItems.Add(pumpAtNightMenu);
+            menu.Items.Add(pumpAlertMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
             tray = new NotifyIcon { Icon = TrayIcon, Text = "N8 Glucose Overlay", ContextMenuStrip = menu, Visible = true };
@@ -462,6 +478,7 @@ namespace N8
                 if (!localPumpLog)
                 {
                     var pumpTime = await client.FetchPumpDataTimeAsync(Config.Server, header, request.Token);
+                    if (!exiting && generation == currentGeneration && !localPumpLog) pumpChecked = DateTimeOffset.UtcNow;
                     if (!exiting && generation == currentGeneration && !localPumpLog && pumpTime != null) { Overlay.State.PumpData = pumpTime; Overlay.State.PumpDataApprox = true; }
                 }
             }
@@ -475,7 +492,17 @@ namespace N8
             if (Demo) return;
             var latest = PumpSync.Read(PumpSync.DefaultFolder);
             localPumpLog = latest != null;
-            if (latest != null) { Overlay.State.PumpData = latest; Overlay.State.PumpDataApprox = false; }
+            if (latest != null) { Overlay.State.PumpData = latest; Overlay.State.PumpDataApprox = false; pumpChecked = DateTimeOffset.UtcNow; }
+            CheckPumpAlert();
+        }
+        /// <summary>Once a minute: the "pump data late" tray notice (PumpAlert). Only where the insulin row is shown and glucose polling works.</summary>
+        private void CheckPumpAlert()
+        {
+            var now = DateTimeOffset.UtcNow;
+            bool connected = header != null && !policy.Unauthorized && !Overlay.State.Error && Config.ShowsInsulinRow();
+            int minutes = Config.ShowsInsulinRow() ? Config.PumpAlertMinutes : -1;
+            int? late = pumpAlert.Check(now, now.ToLocalTime().Hour, Overlay.State.PumpData, Overlay.State.PumpDataApprox, pumpChecked, connected, minutes, Config.PumpAlertAtNight);
+            if (late != null && !quiet) tray.ShowBalloonTip(20000, "N8 · Pump data late", PumpAlert.Message(late.Value, Overlay.State.PumpDataApprox), ToolTipIcon.Warning);
         }
         private void ToggleVisibility()
         {
@@ -490,6 +517,9 @@ namespace N8
             unfitMenu.Enabled = !fitting && LearnedEstimate.Current != null;
             autoFitMenu.Checked = Config.AutoRefit;
             foreach (ToolStripMenuItem item in horizonMenu.DropDownItems) item.Checked = (int)item.Tag == Config.EstimateMinutes;
+            foreach (var entry in pumpAlertMenu.DropDownItems) { var item = entry as ToolStripMenuItem; if (item != null && item.Tag is int) item.Checked = (int)item.Tag == Config.PumpAlertMinutes; }
+            pumpAtNightMenu.Checked = Config.PumpAlertAtNight; pumpAtNightMenu.Enabled = Config.PumpAlertMinutes > 0;
+            pumpAlertMenu.Enabled = Config.ShowsInsulinRow();
             lockMenu.Text = Config.Locked ? "Click-through locked    Ctrl+Alt+G" : "Move mode    Ctrl+Alt+G";
             visibility.Text = Overlay.Visible ? "Hide overlay    Ctrl+Alt+H" : "Show overlay    Ctrl+Alt+H";
         }

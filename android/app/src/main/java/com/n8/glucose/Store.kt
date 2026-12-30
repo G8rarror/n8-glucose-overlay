@@ -80,6 +80,18 @@ object Store {
     fun lastRefitCheck(c: Context): Long? = prefs(c).getLong("lastRefitCheck", 0).takeIf { it > 0 }
     fun saveLastRefitCheck(c: Context, t: Long) = prefs(c).edit().putLong("lastRefitCheck", t).apply()
 
+    /** "Pump data late" notice (PumpAlert): minutes, or -1 for off; unset or unexpected is the default. */
+    fun pumpAlertMinutes(c: Context) = prefs(c).getInt("pumpAlertMinutes", PumpAlert.DEFAULT_MINUTES).let { if (it == -1 || it in PumpAlert.CHOICES) it else PumpAlert.DEFAULT_MINUTES }
+    fun savePumpAlertMinutes(c: Context, minutes: Int) = prefs(c).edit().putInt("pumpAlertMinutes", minutes).apply()
+    fun pumpAlertAtNight(c: Context) = prefs(c).getBoolean("pumpAlertAtNight", false)
+    fun savePumpAlertAtNight(c: Context, on: Boolean) = prefs(c).edit().putBoolean("pumpAlertAtNight", on).apply()
+    /** Newest pump treatment time seen on the site, when it was last read successfully, and whether this late spell was already told. */
+    fun pumpTime(c: Context): Long? = prefs(c).getLong("pumpTime", 0).takeIf { it > 0 }
+    fun pumpChecked(c: Context): Long? = prefs(c).getLong("pumpChecked", 0).takeIf { it > 0 }
+    fun savePumpCheck(c: Context, pumpTime: Long?, checked: Long) = prefs(c).edit().putLong("pumpTime", pumpTime ?: 0).putLong("pumpChecked", checked).apply()
+    fun pumpTold(c: Context) = prefs(c).getBoolean("pumpTold", false)
+    fun savePumpTold(c: Context, told: Boolean) = prefs(c).edit().putBoolean("pumpTold", told).apply()
+
     private var history: LocalHistory? = null
     /** The one LocalHistory for this process, shared by the service and the screen. */
     @Synchronized fun history(c: Context): LocalHistory =

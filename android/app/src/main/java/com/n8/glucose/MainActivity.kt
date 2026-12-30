@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private var fitting = false
     private lateinit var importButton: Button
     private lateinit var autoRefit: CheckBox
+    private lateinit var pumpBox: LinearLayout
     companion object {
         /** Spinner position of "Gluroo or Nightscout"; positions before it are Share regions in Share.REGIONS order. */
         private const val NIGHTSCOUT = 3
@@ -133,11 +134,36 @@ class MainActivity : Activity() {
         column.addView(text("Dexcom Share keeps only 24 hours, so N8 saves readings on this phone as they arrive and can fit after about two weeks. To fit at once, import a Dexcom Clarity export (Clarity › Export, 30 or 90 days). Only times and glucose values are read; names and device details in the file are skipped.", 13f))
         importButton = Button(this).apply { text = "Import Dexcom Clarity export"; setOnClickListener { pickClarity() } }
         column.addView(importButton)
+        pumpBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pumpBox.addView(text("Pump data late notice", 14f, true))
+        pumpBox.addView(text("A notification, not an alarm: says once when no new pump data has reached the site for a while, so insulin on board may be missing recent doses. The phone sees only the newest pump record on the site, which can run up to 30 minutes old when the basal rate is steady, so it waits 30 minutes longer than the time chosen. Held overnight (22:00-07:00) unless turned on below; still late at 07:00, it says so then. With the screen off it checks about every 30 minutes (one small request).", 13f))
+        val pumpChoices = listOf(-1) + PumpAlert.CHOICES
+        pumpBox.addView(Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                pumpChoices.map { if (it < 0) "Off" else if (it % 60 == 0) "After ${it / 60} hours" else "After $it minutes" })
+            setSelection(maxOf(0, pumpChoices.indexOf(Store.pumpAlertMinutes(this@MainActivity))))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val c = this@MainActivity
+                    if (pumpChoices[position] == Store.pumpAlertMinutes(c)) return
+                    Store.savePumpAlertMinutes(c, pumpChoices[position])
+                    PumpNotice.clear(c)
+                    try { PumpCheckJob.schedule(c) } catch (e: Exception) { }
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) { }
+            }
+        })
+        pumpBox.addView(CheckBox(this).apply {
+            text = "Also overnight (22:00-07:00)"; isChecked = Store.pumpAlertAtNight(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> Store.savePumpAlertAtNight(this@MainActivity, on) }
+        })
+        column.addView(pumpBox)
+        showSource()
         column.addView(text("Add the widget", 14f, true))
         column.addView(text("Long-press the home screen › Widgets › N8 Glucose. Or use the button below, if your launcher supports it.", 13f))
         column.addView(Button(this).apply { text = "Add widget to home screen"; setOnClickListener { pinWidget() } })
         column.addView(text("Keep it running", 14f, true))
-        column.addView(text("Some phones stop background apps. Set N8 Glucose's battery use to Unrestricted. It only fetches while the screen is on, so the cost is small.", 13f))
+        column.addView(text("Some phones stop background apps. Set N8 Glucose's battery use to Unrestricted. It fetches glucose only while the screen is on (plus the pump data check, if on), so the cost is small.", 13f))
         column.addView(Button(this).apply { text = "Battery settings for N8 Glucose"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) } catch (e: Exception) { }
         } })
@@ -193,6 +219,7 @@ class MainActivity : Activity() {
         if (shownShare != null && shownShare != share) { val typed = url.text.toString(); url.setText(otherText); otherText = typed; token.setText("") }
         shownShare = share
         kind.visibility = if (share) View.GONE else View.VISIBLE
+        if (::pumpBox.isInitialized) pumpBox.visibility = if (share) View.GONE else View.VISIBLE
         sourceHelp.text = if (share) "Reads straight from Dexcom Share (unofficial; Dexcom may change it). Use the login of the account that shares, not a follower's. Share must be on with at least one follower. Glucose only: no insulin on board. The estimate is fitted from readings saved on this phone (or an imported Clarity export)."
             else "Gluroo: Connections › DIY / Nightscout (Loop) gives the URL and API secret. Own Nightscout: your site address, plus a read-only access token (Admin Tools)."
         urlLabel.text = if (share) "Dexcom username, email or phone number" else "Nightscout or Gluroo URL"

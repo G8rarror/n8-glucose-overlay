@@ -2,20 +2,21 @@
 
 A home-screen widget (plus a small silent notification) showing glucose from Gluroo, any Nightscout site, or Dexcom Share: trend arrow, change per 5 minutes, a 5- to 20-minute estimate range, a low/high notice and insulin on board (Gluroo and Nightscout only). It uses the same read-only requests, estimate, fit, sensor-quality checks and notices as the Windows overlay.
 
-**Secondary display only.** It never alerts, never changes anything on the site, and never talks to the pump. Keep relying on CGM, app and pump alarms.
+**Secondary display only.** It never alarms, never changes anything on the site, and never talks to the pump. Its only other notification is the optional "Pump data late" notice below. Keep relying on CGM, app and pump alarms.
 
 ## How it behaves
 
-- **Fetches only while the screen is on**, and immediately when the screen turns on. When the screen is off nobody can see the widget, so it makes no requests and uses almost no battery.
+- **Fetches only while the screen is on**, and immediately when the screen turns on. When the screen is off nobody can see the widget, so it fetches no glucose and uses almost no battery (only the optional pump data check below runs, about every 30 minutes).
 - One glucose request per CGM reading (about every 5 minutes, never closer than 2 minutes), plus the site's IOB at most every 10 minutes. Backs off on errors, stops on a rejected credential, and pauses until 00:00 UTC if Gluroo's daily limit is hit. Gluroo allows 5,000 requests per account per day; each phone or PC running N8 uses a few hundred.
 - Android requires a visible notification for an app that keeps a widget this current. It is silent and low-priority, and doubles as a glance at the latest reading.
+- **Pump data late notice** (Gluroo and Nightscout only; from 1.6.0, on by default). One ordinary notification, on its own "Pump data late" channel, when no new pump basal or bolus has reached the site for the chosen time plus 30 minutes: by default 90 + 30 = 120 minutes (choices: Off, 90 minutes, 2 hours, 3 hours). The phone only sees the newest pump record on the site (`GET /api/v1/treatments.json?count=5`), which can be 30 minutes old when the basal rate is steady, hence the extra 30; on 24 days of the developer's data, 120 minutes fired about once every 4–5 days, where 90 would have fired about three times a day. It asks you to check that the pump's phone app is open and connected, and says nothing about dosing. Held overnight (22:00–07:00) unless **Also overnight** is ticked; still late at 07:00, it shows then. Shown once per late spell, cleared when new pump data arrives, and never shown when the check itself failed. The check runs with the IOB (every 10 minutes while the screen is on) and, with the screen off, about every 30 minutes through Android's job scheduler: at most about 48 extra small requests a day. Turn the channel off in Android's notification settings, or choose Off, to stop it.
 - The URL and credential stay on the phone. An API secret is turned into its SHA-1 header; an access token is kept as is and sent as a bearer token. Either is stored encrypted with a key held in the phone's keystore. Nothing is backed up or transferred to a new phone.
 
 ## Install
 
 Android 8.0 or newer. The app is installed from an APK file, not the Play Store.
 
-1. Copy `N8-Glucose-Android-1.5.0.apk` to the phone (USB cable, Google Drive, or email to yourself).
+1. Copy `N8-Glucose-Android-1.6.0.apk` to the phone (USB cable, Google Drive, or email to yourself).
 2. Open it on the phone. Android asks to allow installs from that source (Files, Drive, or Gmail); allow it for this install. Google Play Protect may warn that it does not recognise the app; choose **Install anyway**.
 3. Open **N8 Glucose** and pick the **Source**. Most families use **Dexcom Share** (the default) and need no other account. For Gluroo or Nightscout (advanced; adds insulin on board), enter the site URL (Gluroo: `https://your-id.ns.gluroo.com`; Nightscout: your site address), choose the credential type (**API secret**, the 40-character **API secret header**, or a Nightscout **read-only access token** from Admin Tools, which is the safest choice), paste it, and tap **Save and start**. For an address that is not Gluroo's, the app asks you to confirm the site first. For **Dexcom Share** (from 1.4.0), pick the account's region and enter the username and password of the account that shares (the Dexcom account on the phone wearing the sensor, with Share on and at least one follower; a follower's login does not work). Either way it makes one test request and reports whether it was accepted. Allow notifications when asked.
 4. Add the widget: long-press the home screen › **Widgets** › **N8 Glucose**, or tap **Add widget to home screen** in the app. It can be resized.
