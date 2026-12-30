@@ -185,7 +185,7 @@ namespace N8
         public enum AutoAction { Keep, Use, Revert }
 
         /// <summary>
-        /// The monthly automatic refit. Use the new fit only when it passed every check and is no worse than the fit in use on
+        /// The automatic refit. Use the new fit only when it passed every check and is no worse than the fit in use on
         /// the same readings; go back to the damped trend when the fit in use no longer beats it; otherwise change nothing.
         /// </summary>
         public static AutoAction Decide(Result r, FittedModel current)
@@ -199,13 +199,18 @@ namespace N8
             return AutoAction.Keep;
         }
 
-        /// <summary>Due when nothing has been checked yet, or the newer of the fit date and the last check is RefitDays old.</summary>
-        public const int RefitDays = 30;
+        /// <summary>
+        /// Flexible schedule. With a fit in use: due when the newer of the fit date and the last check is RefitDays old, so the fit
+        /// follows a growing child or a new sensor type within a week. Without one: due daily, so the first fit lands as soon as
+        /// LocalHistory reaches MinDays. Decide still only switches to a fit that scores better, so checking often is safe.
+        /// </summary>
+        public const int RefitDays = 7;
         public static bool RefitDue(DateTimeOffset now, DateTimeOffset? fitted, DateTimeOffset? lastCheck)
         {
-            DateTimeOffset? last = fitted;
-            if (lastCheck != null && (last == null || lastCheck > last)) last = lastCheck;
-            return last == null || now - last.Value >= TimeSpan.FromDays(RefitDays);
+            if (fitted == null) return lastCheck == null || now - lastCheck.Value >= TimeSpan.FromDays(1);
+            DateTimeOffset last = fitted.Value;
+            if (lastCheck != null && lastCheck > last) last = lastCheck.Value;
+            return now - last >= TimeSpan.FromDays(RefitDays);
         }
 
         sealed class Sample { public DateTimeOffset T; public int G; public double V; public double[] X; public double Damped; public double Target; public int Fold; public double?[] ShortTarget; public double[] ShortDamped; }

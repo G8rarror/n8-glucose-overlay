@@ -74,6 +74,17 @@ object Store {
     fun fitted(c: Context): FittedModel? = FittedModel.fromJson(prefs(c).getString("fitted", null))
     fun saveFitted(c: Context, m: FittedModel?) = prefs(c).edit().apply { if (m == null) remove("fitted") else putString("fitted", m.toJson()) }.apply()
 
+    /** Refit automatically (ModelFitter.refitDue); on unless turned off. */
+    fun autoRefit(c: Context) = prefs(c).getBoolean("autoRefit", true)
+    fun saveAutoRefit(c: Context, on: Boolean) = prefs(c).edit().putBoolean("autoRefit", on).apply()
+    fun lastRefitCheck(c: Context): Long? = prefs(c).getLong("lastRefitCheck", 0).takeIf { it > 0 }
+    fun saveLastRefitCheck(c: Context, t: Long) = prefs(c).edit().putLong("lastRefitCheck", t).apply()
+
+    private var history: LocalHistory? = null
+    /** The one LocalHistory for this process, shared by the service and the screen. */
+    @Synchronized fun history(c: Context): LocalHistory =
+        history ?: LocalHistory(java.io.File(c.applicationContext.filesDir, LocalHistory.FILE_NAME)).also { history = it }
+
     fun loadPolicy(c: Context) = prefs(c).let { PollPolicy(it.getLong("next", 0), it.getLong("lastAttempt", 0), it.getInt("failures", 0), it.getBoolean("unauthorized", false), it.getInt("authFailures", 0).coerceIn(0, PollPolicy.MAX_AUTH_FAILURES)) }
     fun savePolicy(c: Context, p: PollPolicy) = prefs(c).edit().putLong("next", p.next).putLong("lastAttempt", p.lastAttempt)
         .putInt("failures", p.failures).putBoolean("unauthorized", p.unauthorized).putInt("authFailures", p.authFailures).apply()
@@ -97,6 +108,8 @@ object Store {
     fun clear(c: Context) {
         prefs(c).edit().clear().apply()
         try { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS) } catch (e: Exception) { }
+        // Saved readings go with the connection.
+        synchronized(this) { history = null; java.io.File(c.applicationContext.filesDir, LocalHistory.FILE_NAME).delete() }
     }
 
     // The api-secret header is stored encrypted with a key kept in the Android Keystore; it never leaves this phone.

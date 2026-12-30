@@ -23,7 +23,7 @@ object Gluroo {
     const val HISTORY_COUNT = 6
     /** Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header. */
     const val TOKEN_PREFIX = "token:"
-    private const val USER_AGENT = "N8GlucoseAndroid/1.4.0"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.5.0"
 
     /**
      * Any HTTPS Nightscout site, optionally on another port or under a path. Never plain HTTP, user info, a query,

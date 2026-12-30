@@ -118,10 +118,13 @@ class GlucoseService : Service() {
             try {
                 LearnedEstimate.current = Store.fitted(this)
                 val isShare = Share.isShare(server)
+                val history = Store.history(this)
                 val reading = if (isShare) {
                     val client = shareClient(server, header)
-                    client.latest(System.currentTimeMillis()).also { if (client.accountId != Store.shareAccountId(this)) Store.saveShareAccountId(this, client.accountId) }
+                    // After the screen was off or the phone offline, ask for enough to fill the gap (Share keeps 24 hours).
+                    client.latest(System.currentTimeMillis(), history.shareCount(System.currentTimeMillis())).also { if (client.accountId != Store.shareAccountId(this)) Store.saveShareAccountId(this, client.accountId) }
                 } else Gluroo.entries(server, header, System.currentTimeMillis())
+                history.merge(reading?.recent, System.currentTimeMillis())
                 val after = System.currentTimeMillis()
                 next = when {
                     reading == null -> next.with(status = "No readings returned", error = false)
@@ -157,8 +160,36 @@ class GlucoseService : Service() {
                 policy.fail(0, System.currentTimeMillis()); next = next.with(status = "No connection · retry scheduled", error = true)
             }
             Store.savePolicy(this, policy)
+            if (!next.error) autoRefit(server, header)
             handler.post { busy = false; update(next) }
         }
+    }
+
+    /**
+     * Automatic refit on the worker, after a good poll (see ModelFitter.refitDue): at most one try a day, only when due, and for
+     * Share only once enough readings are kept. Changes only what ModelFitter.decide allows. Nightscout sites cost one history GET.
+     */
+    private var refitAttempt = 0L
+    private fun autoRefit(server: String, header: String) {
+        val now = System.currentTimeMillis()
+        if (!Store.autoRefit(this) || now - refitAttempt < 86_400_000L) return
+        val current = Store.fitted(this)
+        if (!ModelFitter.refitDue(now, current?.fittedMillis(), Store.lastRefitCheck(this))) return
+        val since = now - ModelFitter.FIT_DAYS * 86_400_000L
+        val history = Store.history(this)
+        if (Share.isShare(server) && history.days(since) < ModelFitter.MIN_DAYS) return
+        refitAttempt = now
+        try {
+            if (!Share.isShare(server)) history.merge(Reading.parseAll(Gluroo.history(server, header, since, now), now), now)
+            val result = ModelFitter.fit(history.since(since), now, current)
+            when (ModelFitter.decide(result, current)) {
+                ModelFitter.AutoAction.USE -> { Store.saveFitted(this, result.model); LearnedEstimate.current = result.model }
+                ModelFitter.AutoAction.REVERT -> { Store.saveFitted(this, null); LearnedEstimate.current = null }
+                ModelFitter.AutoAction.KEEP -> { }
+            }
+            Store.saveLastRefitCheck(this, now)
+        } catch (e: ApiException) { if (e.status == 429) { policy.fail(429, now); Store.savePolicy(this, policy) } }
+        catch (e: Throwable) { /* a failed refit leaves the estimate as it was */ }
     }
 
     private fun update(s: Snapshot) {

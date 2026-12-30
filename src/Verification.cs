@@ -175,8 +175,9 @@ namespace N8
         private static void AutoRefitChecks(string root, ModelFitter.Result fit)
         {
             var now = new DateTimeOffset(2026, 12, 28, 12, 0, 0, TimeSpan.Zero);
-            Check(ModelFitter.RefitDue(now, null, null) && ModelFitter.RefitDue(now, now.AddDays(-31), null) && !ModelFitter.RefitDue(now, now.AddDays(-10), null) &&
-                !ModelFitter.RefitDue(now, now.AddDays(-40), now.AddDays(-5)) && ModelFitter.RefitDue(now, null, now.AddDays(-30)), "Automatic refit is due monthly from the newer of the fit date and the last check");
+            Check(ModelFitter.RefitDue(now, null, null) && ModelFitter.RefitDue(now, now.AddDays(-8), null) && !ModelFitter.RefitDue(now, now.AddDays(-5), null) &&
+                !ModelFitter.RefitDue(now, now.AddDays(-40), now.AddDays(-5)) && ModelFitter.RefitDue(now, null, now.AddDays(-1.5)) && !ModelFitter.RefitDue(now, null, now.AddHours(-12)),
+                "Automatic refit: weekly from the newer of the fit date and the last check; daily until a first fit");
             Func<bool, double, double?, double, ModelFitter.Result> r = (usable, fitted, current, damped) => new ModelFitter.Result
             { Usable = usable, CurrentMiss = current, Model = new FittedModel { FittedMiss = fitted, DampedMiss = damped } };
             var inUse = LearnedEstimate.Reference;
@@ -410,6 +411,7 @@ namespace N8
                 Check(policy.Next == now.AddSeconds(300) && !policy.CanPoll(now.AddSeconds(299)), "No data falls back to 5 minutes");
                 HttpTests(header).GetAwaiter().GetResult();
                 ShareTests(now).GetAwaiter().GetResult();
+                HistoryTests(now);
                 DexcomApiTests().GetAwaiter().GetResult();
                 using (var image = OverlayWindow.Draw(new Settings(), new DisplayState { Reading = reading }, now, 1))
                     Check(image.GetPixel(0, 0).A == 0 && image.GetPixel(170, 115).A > 0, "Per-pixel transparent corners and translucent panel");
@@ -435,6 +437,49 @@ namespace N8
             public Func<HttpRequestMessage, HttpResponseMessage> Respond;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { return Task.FromResult(Respond(request)); }
         }
+        private static void HistoryTests(DateTimeOffset now)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "n8-history-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                now = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second, TimeSpan.Zero);
+                Func<int, int, Reading> at = (minutesAgo, g) => new Reading { Time = now.AddMinutes(-minutesAgo), Mgdl = g };
+                var h = new LocalHistory(dir);
+                Check(h.ShareCount(now) == 288, "History: empty history asks Share for its full 24 hours");
+                Check(h.Merge(new[] { at(10, 100), at(5, 105), at(0, 110) }, now) == 3 && h.ShareCount(now) == SensorQuality.ReadingsNeeded, "History: new readings kept; then the usual small Share read");
+                Check(h.Merge(new[] { at(5, 105), new Reading { Time = now.AddSeconds(-10), Mgdl = 110 } }, now) == 0, "History: repeats within 30 seconds are not kept twice");
+                Check(h.Merge(new[] { at(20, 90), at(15, 95) }, now) == 2, "History: older readings (backfill, import) are merged in order");
+                Check(h.Merge(new[] { at(60 * 24 * 91, 80), at(1, 0), at(-10, 120) }, now) == 0, "History: over 90 days old, invalid or future readings are not kept");
+                Check(h.ShareCount(now.AddHours(3)) == 38 && h.ShareCount(now.AddDays(3)) == 288, "History: a gap asks Share for just enough readings, at most 288");
+                var again = new LocalHistory(dir);
+                var kept = again.Since(DateTimeOffset.MinValue);
+                Check(kept.Count == 5 && kept[0].Mgdl == 90 && kept[4].Mgdl == 110 && kept[4].Time == now && Math.Abs(again.Days(DateTimeOffset.MinValue) - 20.0 / 1440) < 1e-9, "History: reloads from disk in time order");
+                string text = File.ReadAllText(again.FilePath);
+                Check(text.StartsWith(LocalHistory.Header + "\r\n") && text.Split('\n').All(l => l.Length == 0 || l.TrimEnd('\r').Split(',').Length == 2), "History file holds only time and value");
+
+                var eastern = TimeZoneInfo.CreateCustomTimeZone("Test Eastern", TimeSpan.FromHours(-5), "Test Eastern", "Test Eastern Standard", "Test Eastern Daylight",
+                    new[] { TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(new DateTime(2000, 1, 1), DateTime.MaxValue.Date, TimeSpan.FromHours(1),
+                        TimeZoneInfo.TransitionTime.CreateFloatingDateRule(new DateTime(1, 1, 1, 2, 0, 0), 3, 2, DayOfWeek.Sunday),
+                        TimeZoneInfo.TransitionTime.CreateFloatingDateRule(new DateTime(1, 1, 1, 2, 0, 0), 11, 1, DayOfWeek.Sunday)) });
+                string csv = "Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Event Subtype,Patient Info,Device Info,Source Device ID,Glucose Value (mg/dL),Insulin Value (u),Carb Value (grams),Duration (hh:mm:ss),Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter ID\r\n" +
+                    "1,,FirstName,,SECRETNAME,,,,,,,,,\r\n2,,DateOfBirth,,2019-01-01,,,,,,,,,\r\n3,,Device,,,\"Mobile App, G7\",iOS G7,,,,,,,\r\n" +
+                    "4,2026-10-15T08:00:00,EGV,,,,iOS G7,123,,,,,1000,SERIAL1\r\n5,2026-12-15T08:00:00,EGV,,,,iOS G7,140,,,,,1300,SERIAL1\r\n" +
+                    "6,2026-12-15T08:05:00,EGV,High,,,iOS G7,High,,,,,1600,SERIAL1\r\n7,2026-12-15T08:10:00,Calibration,,,,iOS G7,150,,,,,,SERIAL1\r\n";
+                var parsed = ClarityImport.Parse(new StringReader("\uFEFF" + csv), eastern);
+                Check(parsed.Readings.Count == 2 && parsed.Skipped == 1 && !parsed.Mmol, "Clarity: only numeric EGV rows read; High/Low, calibrations and header rows skipped");
+                Check(parsed.Readings[0].Time == new DateTimeOffset(2026, 10, 15, 12, 0, 0, TimeSpan.Zero) && parsed.Readings[1].Time == new DateTimeOffset(2026, 12, 15, 13, 0, 0, TimeSpan.Zero),
+                    "Clarity: local times converted with daylight saving (UTC-4 in October, UTC-5 in December)");
+                var mmol = ClarityImport.Parse(new StringReader("Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Glucose Value (mmol/L)\r\n1,2026-12-15T08:00:00,EGV,6.7\r\n"), eastern);
+                Check(mmol.Mmol && mmol.Readings.Count == 1 && mmol.Readings[0].Mgdl == 121, "Clarity: mmol/L exports converted to mg/dL");
+                Reject(delegate { ClarityImport.Parse(new StringReader("a,b,c\r\n1,2,3\r\n"), eastern); }, "Clarity: other CSV files are refused");
+                Check(ClarityImport.Split("1,\"a, \"\"b\"\"\",c").Count == 3 && ClarityImport.Split("1,\"a, \"\"b\"\"\",c")[1] == "a, \"b\"", "Clarity: quoted fields with commas");
+                var keptSeries = Enumerable.Range(0, 100).Select(k => new Reading { Time = now.AddMinutes(-5 * k), Mgdl = 100 + (k * 7) % 50 }).OrderBy(r => r.Time).ToList();
+                var shifted = keptSeries.Select(r => new Reading { Time = r.Time.AddHours(-3), Mgdl = r.Mgdl }).ToList();
+                Check(ClarityImport.OffsetHours(shifted, keptSeries) == 3 && ClarityImport.OffsetHours(keptSeries.Select(r => new Reading { Time = r.Time, Mgdl = r.Mgdl }).ToList(), keptSeries) == 0 &&
+                    ClarityImport.OffsetHours(shifted.Take(10).ToList(), keptSeries) == 0, "Clarity: an export from another time zone is lined up with kept readings, only with enough overlap");
+            }
+            finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+        }
         private static async Task ShareTests(DateTimeOffset now)
         {
             const string account = "11111111-2222-3333-4444-555555555555", session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -450,6 +495,7 @@ namespace N8
             string readings = "[" + string.Join(",", Enumerable.Range(0, 12).Select(k => "{\"WT\":\"" + wt(t0 - 60000 - k * 300000L) + "\",\"ST\":\"x\",\"DT\":\"Date(" + (t0 - k * 300000L) + "-0500)\",\"Value\":" + (150 - 3 * k) + ",\"Trend\":\"FortyFiveUp\"}")) + "]";
             var calls = new List<string>();
             bool expire = false;
+            int expectCount = SensorQuality.ReadingsNeeded;
             Func<HttpRequestMessage, HttpResponseMessage> respond = delegate(HttpRequestMessage request)
             {
                 Check(request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri.StartsWith("https://shareous1.dexcom.com/ShareWebServices/Services/", StringComparison.Ordinal), "Share: HTTPS to the region's Share host only");
@@ -466,7 +512,7 @@ namespace N8
                     Check(body.Contains("\"accountId\":\"" + account + "\"") && !body.Contains("accountName"), "Share: sign-in by account ID");
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("\"" + session + "\"") };
                 }
-                Check(path.EndsWith("Publisher/ReadPublisherLatestGlucoseValues") && request.RequestUri.Query == "?sessionId=" + session + "&minutes=1440&maxCount=" + SensorQuality.ReadingsNeeded, "Share: one read of the newest readings with the session");
+                Check(path.EndsWith("Publisher/ReadPublisherLatestGlucoseValues") && request.RequestUri.Query == "?sessionId=" + session + "&minutes=1440&maxCount=" + expectCount, "Share: one read of the newest readings with the session");
                 if (expire) { expire = false; return new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("{\"Code\":\"SessionIdNotFound\",\"Message\":\"x\"}") }; }
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(readings) };
             };
@@ -475,6 +521,11 @@ namespace N8
                 var r = await client.FetchAsync(CancellationToken.None);
                 Check(r.Mgdl == 150 && r.Direction == "FortyFiveUp" && r.Time == DateTimeOffset.FromUnixTimeMilliseconds(t0 - 60000) && r.Delta == 3 && r.Forecast != null && r.Quality != null && !r.Quality.Flagged, "Share readings parsed (WT time, value, trend name) and analysed like Nightscout ones");
                 Check(client.AccountId == account && string.Join(",", calls) == "AuthenticatePublisherAccount,LoginPublisherAccountById,ReadPublisherLatestGlucoseValues", "Share: first poll looks up the account ID, signs in, reads");
+                Check(r.Recent != null && r.Recent.Count == 12 && r.Recent[0] == r, "Share: every returned reading is handed on for local history");
+                expectCount = 288;
+                var backfill = await client.FetchAsync(CancellationToken.None, 5000);
+                Check(backfill.Mgdl == 150, "Share: a gap asks for up to 288 readings (24 hours), never more");
+                expectCount = SensorQuality.ReadingsNeeded; calls.Clear();
                 calls.Clear(); await client.FetchAsync(CancellationToken.None);
                 Check(string.Join(",", calls) == "ReadPublisherLatestGlucoseValues", "Share: session reused, one request per poll");
                 calls.Clear(); expire = true; await client.FetchAsync(CancellationToken.None);

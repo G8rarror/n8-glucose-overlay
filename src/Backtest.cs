@@ -41,7 +41,15 @@ namespace N8
             int o = Array.IndexOf(args, "--output");
             string folder = o >= 0 && o + 1 < args.Length ? args[o + 1] : Path.GetDirectoryName(Path.GetFullPath(file));
             var current = FittedModelStore.Load(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "N8GlucoseOverlay"));
-            var result = ModelFitter.Fit(Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5)), current);
+            List<Reading> readings;
+            if (file.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+            {
+                // A Clarity export: the same path as the tray import, then the app's fit window (the newest FitDays).
+                using (var reader = new StreamReader(file, Encoding.UTF8, true)) readings = ClarityImport.Parse(reader, TimeZoneInfo.Local).Readings;
+                if (readings.Count > 0) { var newest = readings.Max(r => r.Time); readings = readings.Where(r => r.Time >= newest.AddDays(-GlurooClient.FitDays)).ToList(); }
+            }
+            else readings = Reading.ParseAll(File.ReadAllText(file), DateTimeOffset.UtcNow.AddMinutes(5));
+            var result = ModelFitter.Fit(readings, current);
             File.WriteAllText(Path.Combine(folder, "fit-report.txt"), FitText(result, current), new UTF8Encoding(false));
             return result.Usable ? 0 : 1;
         }

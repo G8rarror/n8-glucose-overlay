@@ -19,8 +19,8 @@ namespace N8
         private readonly RadioButton gluroo = new RadioButton(), nightscout = new RadioButton(), share = new RadioButton(), mgdl = new RadioButton(), mmol = new RadioButton();
         private readonly ComboBox region = new ComboBox();
         private readonly TextBox address = new TextBox(), secret = new TextBox();
-        private readonly CheckBox isApiSecret = new CheckBox(), showSecret = new CheckBox();
-        private readonly Label addressLabel = new Label(), secretLabel = new Label(), loginHelp = new Label(), testResult = new Label(), feedback = new Label();
+        private readonly CheckBox isApiSecret = new CheckBox(), showSecret = new CheckBox(), importClarity = new CheckBox();
+        private readonly Label addressLabel = new Label(), secretLabel = new Label(), loginHelp = new Label(), testResult = new Label(), feedback = new Label(), importNote = new Label();
         private readonly Button back = new Button(), next = new Button(), retest = new Button();
         private Settings pending;
         private Reading tested;
@@ -49,13 +49,13 @@ namespace N8
             var p = pages[0];
             Title(p, "Where are the readings?");
             Note(p, "Pick where this person's CGM readings already go. N8 only reads them; it never changes anything there.", 58, 44);
-            Choice(p, gluroo, "Gluroo", "Uses Gluroo's Nightscout connection. Also shows insulin on board.", 108);
-            Choice(p, nightscout, "My own Nightscout site", "Any Nightscout site (self-hosted or a hosting service). Also shows insulin on board.", 168);
-            Choice(p, share, "Dexcom Share (no Nightscout)", "Signs in to Dexcom's follow service. Glucose only; unofficial, so Dexcom may change it.", 228);
+            Choice(p, share, "Dexcom Share (most families)", "Just the Dexcom login. Glucose only; unofficial, so Dexcom may change it.", 108);
             region.DropDownStyle = ComboBoxStyle.DropDownList; region.Items.AddRange(new object[] { "United States", "Outside the US", "Japan" }); region.SelectedIndex = 0;
-            region.SetBounds(46, 290, 220, 30); p.Controls.Add(region);
+            region.SetBounds(46, 166, 220, 30); p.Controls.Add(region);
+            Choice(p, gluroo, "Gluroo (advanced)", "Uses Gluroo's Nightscout connection. Also shows insulin on board.", 210);
+            Choice(p, nightscout, "My own Nightscout site (advanced)", "Any Nightscout site (self-hosted or a hosting service). Also shows insulin on board.", 270);
             share.CheckedChanged += delegate { region.Enabled = share.Checked; };
-            gluroo.Checked = true; region.Enabled = false;
+            share.Checked = true; region.Enabled = true;
             Note(p, "Display only. Keep the CGM app, pump and their alarms for treatment decisions; N8 gives no alarms or dosing advice.", 340, 44);
 
             p = pages[1];
@@ -80,6 +80,9 @@ namespace N8
             Title(p, "Test the connection");
             testResult.SetBounds(24, 62, 548, 200); testResult.Font = new Font("Segoe UI", 11); testResult.ForeColor = Color.FromArgb(22, 41, 55); p.Controls.Add(testResult);
             retest.Text = "Test again"; retest.SetBounds(24, 270, 140, 32); retest.Click += async delegate { await TestAsync(); }; p.Controls.Add(retest);
+            importClarity.Text = "After Finish, import a Dexcom Clarity export (optional)"; importClarity.SetBounds(24, 306, 548, 28); p.Controls.Add(importClarity);
+            importNote.Text = "Personalizes the estimate at once. In Clarity: Export, 30 or 90 days. Only times and glucose values are read. Without it, N8 personalizes itself after about two weeks.";
+            importNote.SetBounds(24, 334, 548, 44); importNote.ForeColor = Color.FromArgb(65, 85, 101); p.Controls.Add(importNote);
             GoTo(0);
         }
 
@@ -93,6 +96,9 @@ namespace N8
             next.Text = page == pages.Length - 1 ? "Finish" : "Next";
             next.Enabled = !testing && (page < pages.Length - 1 || tested != null);
             feedback.Text = "";
+            // Nightscout and Gluroo sites hold weeks of history, so only Share needs the import to fit at once.
+            importClarity.Visible = importNote.Visible = IsShare;
+            if (!IsShare) importClarity.Checked = false;
             if (page == 1) ShowLogin();
         }
 
@@ -216,7 +222,9 @@ namespace N8
                 pending.Mmol = mmol.Checked;
                 app.FinishSetup(pending, tested, testedShare);
                 testedShare = null;
+                bool import = importClarity.Checked;
                 Close();
+                if (import) { var _ = app.ImportClarityAsync(); }
             }
             catch (ArgumentException ex) { feedback.Text = ex.Message; }
             catch (Exception) { feedback.Text = "Could not save settings. Check access to your local app data folder."; }

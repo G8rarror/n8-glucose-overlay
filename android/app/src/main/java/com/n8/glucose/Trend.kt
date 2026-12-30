@@ -26,6 +26,8 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
     var aheadHigh: Array<Double?>? = null
     /** Sensor-quality check against the readings before; when flagged the estimate text is paused (notices are unaffected). */
     var quality = SensorQuality.Result()
+    /** Every reading the poll returned (newest first, deduplicated, this one included), for LocalHistory; null when not from a poll. */
+    var recent: List<Reading>? = null
 
     /** Middle, low and high at the given horizon: 20 is the main estimate, 5/10/15 the shorter ones; null for any other horizon. */
     fun estimateAt(minutes: Int): Triple<Double?, Double?, Double?>? {
@@ -59,6 +61,7 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
             for (r in readings.sortedByDescending { it.time })
                 if (ordered.isEmpty() || ordered.last().time - r.time >= 30_000) ordered.add(r)
             analyze(ordered)
+            ordered[0].recent = ordered
             return ordered[0]
         }
 
@@ -107,6 +110,7 @@ class Reading(val mgdl: Int, val time: Long, val direction: String?) {
             for (r in readings.sortedByDescending { it.time })
                 if (ordered.isEmpty() || ordered.last().time - r.time >= 30_000) ordered.add(r)
             analyze(ordered)
+            ordered[0].recent = ordered
             return ordered[0]
         }
 

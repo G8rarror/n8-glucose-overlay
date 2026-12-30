@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -38,23 +39,42 @@ namespace N8
         private readonly ToolStripMenuItem fitMenu, unfitMenu, autoFitMenu, horizonMenu;
         private bool fitting;
         private DateTimeOffset autoAttempt = DateTimeOffset.MinValue;
+        private readonly LocalHistory history;
         /// <summary>
-        /// Monthly automatic refit (Settings.AutoRefit). Checked every 10 minutes; runs when due, at most one try a day, never while
-        /// the site is pausing requests. One history GET like the tray item. Changes only what ModelFitter.Decide allows.
+        /// Readings to fit on: the last FitDays kept on this PC, plus (for Nightscout or Gluroo) one history download, which is
+        /// also kept so later fits need less. Dexcom Share has only 24 hours, so for Share this is LocalHistory alone.
+        /// </summary>
+        private async Task<List<Reading>> FitReadingsAsync()
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!IsShare)
+            {
+                string json = await client.FetchHistoryJsonAsync(Config.Server, header, now.AddDays(-GlurooClient.FitDays), CancellationToken.None);
+                var server = await Task.Run(() => Reading.ParseAll(json, DateTimeOffset.UtcNow));
+                await Task.Run(() => history.Merge(server, DateTimeOffset.UtcNow));
+            }
+            return await Task.Run(() => history.Since(now.AddDays(-GlurooClient.FitDays)));
+        }
+        private double KeptDays { get { return history.Days(DateTimeOffset.UtcNow.AddDays(-GlurooClient.FitDays)); } }
+        /// <summary>
+        /// Automatic refit (Settings.AutoRefit; see ModelFitter.RefitDue for the schedule). Checked every 10 minutes; runs when due,
+        /// at most one try a day, never while the site is pausing requests. For Share it waits until enough readings are kept.
+        /// Changes only what ModelFitter.Decide allows.
         /// </summary>
         private async Task AutoRefitAsync()
         {
             var now = DateTimeOffset.UtcNow;
-            if (!Config.AutoRefit || Demo || fitting || exiting || header == null || string.IsNullOrEmpty(Config.Server) || IsShare || policy.Unauthorized) return;
+            if (!Config.AutoRefit || Demo || fitting || exiting || header == null || string.IsNullOrEmpty(Config.Server) || policy.Unauthorized) return;
             if (policy.Next - now > TimeSpan.FromMinutes(20) || now - autoAttempt < TimeSpan.FromDays(1)) return;
+            if (IsShare && KeptDays < ModelFitter.MinDays) return;
             var current = LearnedEstimate.Current;
             if (!ModelFitter.RefitDue(now, current == null ? null : current.Fitted, AutoRefitLog.LastCheck(root))) return;
             autoAttempt = now; fitting = true; UpdateMenus();
             try
             {
-                string json = await client.FetchHistoryJsonAsync(Config.Server, header, now.AddDays(-GlurooClient.FitDays), CancellationToken.None);
+                var readings = await FitReadingsAsync();
                 if (exiting || !Config.AutoRefit) return;
-                var result = await Task.Run(() => ModelFitter.Fit(Reading.ParseAll(json, DateTimeOffset.UtcNow), current));
+                var result = await Task.Run(() => ModelFitter.Fit(readings, current));
                 if (exiting || !ReferenceEquals(current, LearnedEstimate.Current)) return;
                 var action = ModelFitter.Decide(result, current);
                 if (action == ModelFitter.AutoAction.Use) { FittedModelStore.Save(root, result.Model); LearnedEstimate.Current = result.Model; }
@@ -62,7 +82,7 @@ namespace N8
                 AutoRefitLog.Append(root, DateTimeOffset.UtcNow, action, result);
                 string f = "0.0";
                 if (!quiet && action == ModelFitter.AutoAction.Use)
-                    tray.ShowBalloonTip(10000, "N8 · Estimate refitted", "Monthly refit to the last " + result.Days.ToString("0", CultureInfo.InvariantCulture) + " days: average miss " + result.Model.FittedMiss.ToString(f, CultureInfo.InvariantCulture) +
+                    tray.ShowBalloonTip(10000, "N8 · Estimate refitted", "Refit to the last " + result.Days.ToString("0", CultureInfo.InvariantCulture) + " days: average miss " + result.Model.FittedMiss.ToString(f, CultureInfo.InvariantCulture) +
                         " mg/dL (fit in use " + (result.CurrentMiss == null ? "none" : result.CurrentMiss.Value.ToString(f, CultureInfo.InvariantCulture)) + ", damped trend " + result.Model.DampedMiss.ToString(f, CultureInfo.InvariantCulture) + "). Low notices unchanged.", ToolTipIcon.Info);
                 else if (!quiet && action == ModelFitter.AutoAction.Revert)
                     tray.ShowBalloonTip(10000, "N8 · Estimate reset", "The fitted estimate no longer beat the built-in damped trend on the last " + result.Days.ToString("0", CultureInfo.InvariantCulture) + " days, so the damped trend is shown again. Low notices unchanged.", ToolTipIcon.Info);
@@ -74,35 +94,43 @@ namespace N8
         private string EstimateSummary()
         {
             var m = LearnedEstimate.Current;
-            if (m == null) return "Shown estimate: damped trend (built in). \"Fit estimate to my data…\" in the tray menu can fit one to this person's readings.";
+            if (m == null) return "Shown estimate: damped trend (built in). \"Fit estimate to my data…\" in the tray menu can fit one to this person's readings (" +
+                KeptDays.ToString("0.0", CultureInfo.InvariantCulture) + " days saved on this PC).";
             var t = m.Fitted;
             string text = "Shown estimate: fitted" + (t == null ? "" : " on " + t.Value.ToLocalTime().ToString("yyyy-MM-dd")) + " to " + m.Days.ToString("0", CultureInfo.InvariantCulture) +
                 " days of readings (average miss " + m.FittedMiss.ToString("0.0", CultureInfo.InvariantCulture) + " vs " + m.DampedMiss.ToString("0.0", CultureInfo.InvariantCulture) + " mg/dL for the damped trend).";
-            if (t != null && DateTimeOffset.UtcNow - t.Value > TimeSpan.FromDays(45)) text += " It is over 45 days old; refit it.";
+            if (t != null && DateTimeOffset.UtcNow - t.Value > TimeSpan.FromDays(45)) text += Config.AutoRefit ? " It is over 45 days old: newer fits have not scored better." : " It is over 45 days old; refit it.";
             return text;
         }
-        private async Task FitAsync()
+        private async Task FitAsync(bool confirmed = false)
         {
             if (fitting) return;
-            if (Demo || header == null || string.IsNullOrEmpty(Config.Server)) { MessageBox.Show("Connect to Nightscout or Gluroo in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-            if (IsShare) { MessageBox.Show("Fitting needs weeks of readings, and Dexcom Share only keeps the last 24 hours.\n\nThe built-in damped trend stays in use. To fit, connect a Nightscout or Gluroo site that holds this person's history.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-            if (policy.Unauthorized) { MessageBox.Show("The site rejected the saved credential. Update it in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-            if (MessageBox.Show("N8 will download the last " + GlurooClient.FitDays + " days of CGM readings from " + Source + " (one request, a few MB), fit the 20-minute estimate to them on this PC, " +
-                "and show how it scores on weeks it was not fitted on before you decide to use it.\n\nNothing is uploaded and the downloaded readings are not kept. Low and high notices are not affected.\n\nContinue?",
+            if (IsShare && KeptDays < ModelFitter.MinDays)
+            {
+                MessageBox.Show("N8 has " + KeptDays.ToString("0.0", CultureInfo.InvariantCulture) + " days of readings saved on this PC; a fit needs " + ModelFitter.MinDays + ".\n\n" +
+                    "Dexcom Share only keeps the last 24 hours, so N8 saves each reading as it arrives. Keep N8 running and it fits itself once there are enough (if automatic refit is on), " +
+                    "or use \"Import Dexcom Clarity export…\" in the tray menu to add up to 90 days at once.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!IsShare && (Demo || header == null || string.IsNullOrEmpty(Config.Server))) { MessageBox.Show("Connect a source in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (!IsShare && policy.Unauthorized) { MessageBox.Show("The site rejected the saved credential. Update it in Settings first.", "N8 · Fit estimate", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (!confirmed && MessageBox.Show((IsShare ? "N8 will fit the 20-minute estimate to the last " + GlurooClient.FitDays + " days of readings saved on this PC" :
+                "N8 will download the last " + GlurooClient.FitDays + " days of CGM readings from " + Source + " (one request, a few MB), fit the 20-minute estimate to them on this PC,") +
+                " and show how it scores on weeks it was not fitted on before you decide to use it.\n\nNothing is uploaded. Only times and glucose values are kept, on this PC. Low and high notices are not affected.\n\nContinue?",
                 "N8 · Fit estimate", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             fitting = true; UpdateMenus();
             string title = "N8 · Fit estimate";
             try
             {
-                string json = await client.FetchHistoryJsonAsync(Config.Server, header, DateTimeOffset.UtcNow.AddDays(-GlurooClient.FitDays), CancellationToken.None);
+                var readings = await FitReadingsAsync();
                 var inUse = LearnedEstimate.Current;
-                var result = await Task.Run(() => ModelFitter.Fit(Reading.ParseAll(json, DateTimeOffset.UtcNow), inUse));
+                var result = await Task.Run(() => ModelFitter.Fit(readings, inUse));
                 string report = ModelFitter.Report(result, Config.Mmol);
                 if (!result.Usable) { MessageBox.Show(report + "\nThe shown estimate is unchanged.", title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
                 if (MessageBox.Show(report + "\nShow the fitted estimate from now on?", title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 FittedModelStore.Save(root, result.Model);
                 LearnedEstimate.Current = result.Model;
-                MessageBox.Show("Done. The fitted estimate shows from the next reading. Refit about once a month.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("Done. The fitted estimate shows from the next reading." + (Config.AutoRefit ? " N8 checks weekly for a better fit." : " Refit now and then, or turn on automatic refit in the tray menu."), title, MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (ApiException ex)
             {
@@ -121,10 +149,46 @@ namespace N8
             catch (Exception) { MessageBox.Show("Could not delete the saved fit.", "N8 · Fit estimate"); }
             UpdateMenus();
         }
+        /// <summary>
+        /// Adds readings from a Dexcom Clarity CSV export to LocalHistory, so a fit can run at once instead of after two weeks.
+        /// Only times and glucose values are read and kept (see ClarityImport); the file itself is not copied or changed.
+        /// </summary>
+        public async Task ImportClarityAsync(IWin32Window owner = null)
+        {
+            const string title = "N8 · Import Clarity export";
+            string path;
+            using (var dialog = new OpenFileDialog { Title = "Choose a Dexcom Clarity CSV export", Filter = "Clarity export (*.csv)|*.csv|All files (*.*)|*.*" })
+            {
+                try { dialog.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\Downloads"; } catch (Exception) { }
+                if (dialog.ShowDialog(owner) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+            ClarityImport.Result parsed; int shift, added;
+            try
+            {
+                parsed = await Task.Run(() => { using (var reader = new StreamReader(path, System.Text.Encoding.UTF8, true)) return ClarityImport.Parse(reader, TimeZoneInfo.Local); });
+                var readings = parsed.Readings;
+                shift = await Task.Run(() => ClarityImport.OffsetHours(readings, history.Since(DateTimeOffset.MinValue)));
+                if (shift != 0) foreach (var r in readings) r.Time = r.Time.AddHours(shift);
+                added = await Task.Run(() => history.Merge(readings, DateTimeOffset.UtcNow));
+            }
+            catch (FormatException ex) { MessageBox.Show(owner, ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            catch (Exception) { MessageBox.Show(owner, "Could not read that file.", title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (parsed.Readings.Count == 0) { MessageBox.Show(owner, "The file has no glucose readings.", title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            var first = parsed.Readings.Min(r => r.Time); var last = parsed.Readings.Max(r => r.Time);
+            double kept = KeptDays;
+            string text = "Read " + parsed.Readings.Count + " readings from " + first.ToLocalTime().ToString("yyyy-MM-dd") + " to " + last.ToLocalTime().ToString("yyyy-MM-dd") + "; " + added + " were new. " +
+                "Readings older than " + LocalHistory.KeepDays + " days are not kept." + (shift != 0 ? "\n\nThe export's clock was " + Math.Abs(shift) + " h " + (shift > 0 ? "behind" : "ahead of") + " this PC's; its times were corrected." : "") +
+                "\n\nOnly times and glucose values were read. Names, dates of birth and device details in the file were skipped and are not stored.\n\n" +
+                "Saved on this PC: " + kept.ToString("0.0", CultureInfo.InvariantCulture) + " days of the last " + GlurooClient.FitDays + ".";
+            if (kept < ModelFitter.MinDays || fitting) { MessageBox.Show(owner, text + (kept < ModelFitter.MinDays ? " A fit needs " + ModelFitter.MinDays + "." : ""), title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (MessageBox.Show(owner, text + "\n\nFit the estimate to them now?", title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) await FitAsync(true);
+        }
         public OverlayApp(string dataRoot, bool demo, bool quietMode)
         {
             quiet = quietMode;
             root = dataRoot;
+            history = new LocalHistory(dataRoot);
             LearnedEstimate.Current = FittedModelStore.Load(dataRoot);
             forecastLog = new ForecastLog(dataRoot);
             store = new SettingsStore(dataRoot); ratesPath = Path.Combine(dataRoot, "request-limits.json");
@@ -171,12 +235,13 @@ namespace N8
             });
             fitMenu = new ToolStripMenuItem("Fit estimate to my data…", null, async delegate { await FitAsync(); }); menu.Items.Add(fitMenu);
             unfitMenu = new ToolStripMenuItem("Stop using fitted estimate", null, delegate { StopFitted(); }); menu.Items.Add(unfitMenu);
-            autoFitMenu = new ToolStripMenuItem("Refit estimate monthly (automatic)", null, delegate
+            autoFitMenu = new ToolStripMenuItem("Refit estimate automatically", null, delegate
             {
                 Config.AutoRefit = !Config.AutoRefit; SavePosition(); UpdateMenus();
                 if (Config.AutoRefit) autoAttempt = DateTimeOffset.MinValue;
             });
             menu.Items.Add(autoFitMenu);
+            menu.Items.Add("Import Dexcom Clarity export…", null, async delegate { await ImportClarityAsync(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
             tray = new NotifyIcon { Icon = TrayIcon, Text = "N8 Glucose Overlay", ContextMenuStrip = menu, Visible = true };
@@ -270,8 +335,9 @@ namespace N8
                     // Persist the interval before sending, including across restart.
                     SaveRates();
                     Overlay.State.Status = "Connecting to " + Source + "…";
-                    var reading = IsShare ? await ShareClient().FetchAsync(request.Token) : await client.FetchAsync(Config.Server, header, request.Token);
+                    var reading = IsShare ? await ShareClient().FetchAsync(request.Token, history.ShareCount(now)) : await client.FetchAsync(Config.Server, header, request.Token);
                     if (exiting || generation != currentGeneration) return;
+                    if (reading != null) history.Merge(reading.Recent, DateTimeOffset.UtcNow);
                     if (IsShare && share.AccountId != Config.ShareAccountId) { Config.ShareAccountId = share.AccountId; SavePosition(); }
                     // Arrival time is only meaningful when this PC was already polling; after start-up or sleep it would measure the gap instead.
                     if (reading != null && now - previousPoll <= TimeSpan.FromMinutes(10)) reading.Seen = DateTimeOffset.UtcNow;
@@ -450,6 +516,7 @@ namespace N8
             var now = DateTimeOffset.UtcNow;
             policy.Begin(now, Config.PollSeconds); policy.Success();
             Overlay.State.Accept(reading, Source);
+            history.Merge(reading.Recent, now);
             policy.Schedule(now, reading.Time, Config.PollSeconds);
             try { SaveRates(); } catch (Exception) { }
             Overlay.Render();

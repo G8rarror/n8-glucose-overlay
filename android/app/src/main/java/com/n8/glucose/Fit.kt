@@ -99,13 +99,42 @@ object ModelFitter {
         var samples = 0
         val foldFitted = DoubleArray(FOLDS)
         val foldDamped = DoubleArray(FOLDS)
+        /** Average miss of the fit already in use on the same estimates; null when none was passed or it is invalid. */
+        var currentMiss: Double? = null
+    }
+
+    enum class AutoAction { KEEP, USE, REVERT }
+
+    /**
+     * The automatic refit. Use the new fit only when it passed every check and is no worse than the fit in use on the same
+     * readings; go back to the damped trend when the fit in use no longer beats it; otherwise change nothing. Same as Windows.
+     */
+    fun decide(r: Result?, current: FittedModel?): AutoAction {
+        val model = r?.model ?: return AutoAction.KEEP
+        val currentMiss = r.currentMiss
+        val hasCurrent = current != null && currentMiss != null
+        val allowance = if (hasCurrent && current!!.short == null && model.short != null) MIN_GAIN else 0.0
+        if (r.usable && (!hasCurrent || model.fittedMiss <= currentMiss!! + allowance)) return AutoAction.USE
+        if (hasCurrent && currentMiss!! > model.dampedMiss) return AutoAction.REVERT
+        return AutoAction.KEEP
+    }
+
+    /**
+     * Flexible schedule, as on Windows. With a fit in use: due when the newer of the fit date and the last check is REFIT_DAYS
+     * old. Without one: due daily, so the first fit lands as soon as LocalHistory reaches MIN_DAYS.
+     */
+    const val REFIT_DAYS = 7
+    fun refitDue(now: Long, fitted: Long?, lastCheck: Long?): Boolean {
+        if (fitted == null) return lastCheck == null || now - lastCheck >= 86_400_000L
+        val last = maxOf(fitted, lastCheck ?: 0L)
+        return now - last >= REFIT_DAYS * 86_400_000L
     }
 
     private class Sample(val g: Int, val v: Double, val x: DoubleArray, val damped: Double, val target: Double, val fold: Int,
                          val shortTarget: Array<Double?>, val shortDamped: DoubleArray)
 
     /** readings: any order; duplicates within 30 seconds are dropped. */
-    fun fit(readings: List<Reading>, nowMillis: Long = System.currentTimeMillis()): Result {
+    fun fit(readings: List<Reading>, nowMillis: Long = System.currentTimeMillis(), current: FittedModel? = null): Result {
         val d = ArrayList<Reading>()
         for (r in readings.sortedBy { it.time })
             if (d.isEmpty() || r.time - d.last().time >= 30_000) d.add(Reading(r.mgdl, r.time, r.direction))
@@ -159,6 +188,8 @@ object ModelFitter {
             result.foldFitted[k] /= foldCount[k]; result.foldDamped[k] /= foldCount[k]
             if (result.foldFitted[k] < result.foldDamped[k]) better++
         }
+        if (current != null && current.isValid() && samples.isNotEmpty())
+            result.currentMiss = round(samples.sumOf { abs(it.g + dot(current.coefficients, it.x) - it.target) } / samples.size, 2)
         val base = train(samples)
         val c = maxOf(1, count)
         val final = FittedModel(base.coefficients, base.low10, base.high90, Instant.ofEpochMilli(nowMillis / 1000 * 1000).toString(), round(span, 1), samples.size,

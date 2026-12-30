@@ -31,7 +31,7 @@ object Share {
     private val WT = Regex("Date\\((\\d{1,15})(?:[+-]\\d{4})?\\)")
     private val TREND_NAMES = arrayOf("None", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown", "NotComputable", "RateOutOfRange")
     private const val MAX_BYTES = 65536
-    private const val USER_AGENT = "N8GlucoseAndroid/1.4.0"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.5.0"
 
     /** POST url with a JSON body; returns HTTP status and body. Replaced in unit tests. */
     var transport: (url: String, body: String) -> Pair<Int, String> = ::post
@@ -80,16 +80,17 @@ object Share {
         }
         fun matches(region: String, stored: String) = region == this.region && login(stored) == username to password
 
-        /** Newest reading, analysed like Nightscout readings; null when Share has none. */
-        fun latest(now: Long): Reading? {
+        /** Newest reading, analysed like Nightscout readings; null when Share has none. count: readings to ask for, up to 288 (24 hours) to fill a gap in LocalHistory. */
+        fun latest(now: Long, count: Int = SensorQuality.READINGS_NEEDED): Reading? {
+            val n = count.coerceIn(SensorQuality.READINGS_NEEDED, 288)
             if (session == null) signIn()
-            val json = try { read() } catch (e: ShareException) {
+            val json = try { read(n) } catch (e: ShareException) {
                 if (!e.session) throw e
-                session = null; signIn(); read()
+                session = null; signIn(); read(n)
             }
             return parse(json, now)
         }
-        private fun read() = call("Publisher/ReadPublisherLatestGlucoseValues?sessionId=" + URLEncoder.encode(session, "UTF-8") + "&minutes=1440&maxCount=${SensorQuality.READINGS_NEEDED}", "")
+        private fun read(count: Int) = call("Publisher/ReadPublisherLatestGlucoseValues?sessionId=" + URLEncoder.encode(session, "UTF-8") + "&minutes=1440&maxCount=$count", "")
         private fun signIn() {
             val app = applicationId(region)
             if (accountId == null) {

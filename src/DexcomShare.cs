@@ -67,12 +67,14 @@ namespace N8
         public static string ApplicationId(string region) { return region == "jp" ? "d8665ade-9673-4e27-9ff6-92db4ce13d13" : "d89443d2-327c-4a6f-89e5-496bbb0317db"; }
         public static bool IsId(string text) { return text != null && Regex.IsMatch(text, @"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z") && text != NullId; }
         /// <summary>Newest reading with the same analysis as Nightscout readings (trend, estimate, sensor-quality check), or null when Share has none.</summary>
-        public async Task<Reading> FetchAsync(CancellationToken cancel)
+        /// <param name="count">Readings to ask for: the usual few, or up to 288 (24 hours) to fill a gap in LocalHistory.</param>
+        public async Task<Reading> FetchAsync(CancellationToken cancel, int count = SensorQuality.ReadingsNeeded)
         {
             if (sessionId == null) await SignInAsync(cancel).ConfigureAwait(false);
+            count = Math.Max(SensorQuality.ReadingsNeeded, Math.Min(288, count));
             string json = null;
             bool expired = false;
-            try { json = await ReadAsync(cancel).ConfigureAwait(false); }
+            try { json = await ReadAsync(cancel, count).ConfigureAwait(false); }
             catch (ShareException ex)
             {
                 if (!ex.Session) throw;
@@ -83,13 +85,13 @@ namespace N8
                 // Sessions expire; sign in again once and retry.
                 sessionId = null;
                 await SignInAsync(cancel).ConfigureAwait(false);
-                json = await ReadAsync(cancel).ConfigureAwait(false);
+                json = await ReadAsync(cancel, count).ConfigureAwait(false);
             }
             return Parse(json, DateTimeOffset.UtcNow);
         }
-        private Task<string> ReadAsync(CancellationToken cancel)
+        private Task<string> ReadAsync(CancellationToken cancel, int count)
         {
-            return PostAsync("Publisher/ReadPublisherLatestGlucoseValues?sessionId=" + Uri.EscapeDataString(sessionId) + "&minutes=1440&maxCount=" + SensorQuality.ReadingsNeeded, null, cancel);
+            return PostAsync("Publisher/ReadPublisherLatestGlucoseValues?sessionId=" + Uri.EscapeDataString(sessionId) + "&minutes=1440&maxCount=" + count, null, cancel);
         }
         private async Task SignInAsync(CancellationToken cancel)
         {
@@ -193,7 +195,9 @@ namespace N8
             var ordered = new List<Reading>();
             foreach (var r in readings.OrderByDescending(r => r.Time))
                 if (ordered.Count == 0 || (ordered[ordered.Count - 1].Time - r.Time).TotalSeconds >= 30) ordered.Add(r);
-            return Reading.AnalyzeNewest(ordered, null);
+            var newest = Reading.AnalyzeNewest(ordered, null);
+            newest.Recent = ordered;
+            return newest;
         }
         public void Dispose() { http.Dispose(); }
     }

@@ -27,7 +27,7 @@ namespace N8
         public int MetricsPort { get; set; }
         /// <summary>Comma-separated IP addresses allowed to read /metrics (the Prometheus server).</summary>
         public string MetricsAllowFrom { get; set; }
-        /// <summary>Refit the 20-minute estimate about monthly and switch only when the new fit passes every check. Off by default.</summary>
+        /// <summary>Refit the 20-minute estimate on ModelFitter.RefitDue's schedule and switch only when the new fit passes every check. On for new installs since 1.7.0; settings saved earlier keep their choice.</summary>
         public bool AutoRefit { get; set; }
         /// <summary>Which estimate the overlay shows: 5, 10, 15 or 20 minutes ahead. Default 20.</summary>
         public int EstimateMinutes { get; set; }
@@ -40,7 +40,7 @@ namespace N8
         public Settings()
         {
             X = 40; Y = 40; ScalePercent = 100; PanelOpacity = 78;
-            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102; EstimateMinutes = 20;
+            StaleMinutes = 10; PollSeconds = 120; Locked = true; MetricsPort = 9102; EstimateMinutes = 20; AutoRefit = true;
         }
         public void Validate()
         {
@@ -198,6 +198,8 @@ namespace N8
         public double?[] Ahead, AheadLow, AheadHigh;
         /// <summary>Sensor-quality check of this reading against those before it; when flagged the estimate text is paused (notices are unaffected).</summary>
         public SensorQuality.Result Quality;
+        /// <summary>Every reading the poll returned (newest first, deduplicated, this one included), for LocalHistory; null for readings not from a poll.</summary>
+        public List<Reading> Recent;
         public static readonly int[] ShortHorizons = { 5, 10, 15 };
         public const int ForecastMinutes = 20;
         public string Arrow { get { return TrendArrow(Direction); } }
@@ -374,6 +376,7 @@ namespace N8
             foreach (var r in readings.OrderByDescending(r => r.Time))
                 if (ordered.Count == 0 || (ordered[ordered.Count - 1].Time - r.Time).TotalSeconds >= 30) ordered.Add(r);
             Analyze(ordered);
+            ordered[0].Recent = ordered;
             return ordered[0];
         }
         /// <summary>Every valid reading in a Nightscout entries array, newest first and deduplicated; nothing analysed. Used by the backtest.</summary>

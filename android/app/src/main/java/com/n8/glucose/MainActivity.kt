@@ -45,6 +45,14 @@ class MainActivity : Activity() {
     private lateinit var unfitButton: Button
     private val worker = Executors.newSingleThreadExecutor()
     private var fitting = false
+    private lateinit var importButton: Button
+    private lateinit var autoRefit: CheckBox
+    companion object {
+        /** Spinner position of "Gluroo or Nightscout"; positions before it are Share regions in Share.REGIONS order. */
+        private const val NIGHTSCOUT = 3
+        private const val PICK_CLARITY = 7
+        private const val DAY = 86_400_000L
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,11 +64,11 @@ class MainActivity : Activity() {
         column.addView(text("N8 Glucose", 24f, true))
         column.addView(text("A home-screen widget for glucose from Gluroo, any Nightscout site, or Dexcom Share: reading, trend, a 5- to 20-minute estimate and (from Nightscout sites) insulin on board. Read-only: it never changes anything at the source and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
         column.addView(text("Data source", 14f, true))
-        val sources = listOf("Gluroo or Nightscout", "Dexcom Share · United States", "Dexcom Share · outside the US", "Dexcom Share · Japan")
+        val sources = listOf("Dexcom Share · United States", "Dexcom Share · outside the US", "Dexcom Share · Japan", "Gluroo or Nightscout (advanced)")
         val saved = Store.server(this)
         source = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, sources)
-            setSelection(if (Share.isShare(saved)) Share.REGIONS.indexOf(Share.region(saved!!)) + 1 else 0)
+            setSelection(if (Share.isShare(saved)) Share.REGIONS.indexOf(Share.region(saved!!)) else if (saved != null) NIGHTSCOUT else 0)
         }
         column.addView(source)
         sourceHelp = text("", 13f)
@@ -117,6 +125,14 @@ class MainActivity : Activity() {
         column.addView(fitButton)
         unfitButton = Button(this).apply { text = "Stop using fitted estimate"; setOnClickListener { stopFitted() } }
         column.addView(unfitButton)
+        autoRefit = CheckBox(this).apply {
+            text = "Refit automatically (checks weekly; switches only to a fit that scores better)"; isChecked = Store.autoRefit(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> Store.saveAutoRefit(this@MainActivity, on) }
+        }
+        column.addView(autoRefit)
+        column.addView(text("Dexcom Share keeps only 24 hours, so N8 saves readings on this phone as they arrive and can fit after about two weeks. To fit at once, import a Dexcom Clarity export (Clarity › Export, 30 or 90 days). Only times and glucose values are read; names and device details in the file are skipped.", 13f))
+        importButton = Button(this).apply { text = "Import Dexcom Clarity export"; setOnClickListener { pickClarity() } }
+        column.addView(importButton)
         column.addView(text("Add the widget", 14f, true))
         column.addView(text("Long-press the home screen › Widgets › N8 Glucose. Or use the button below, if your launcher supports it.", 13f))
         column.addView(Button(this).apply { text = "Add widget to home screen"; setOnClickListener { pinWidget() } })
@@ -127,7 +143,7 @@ class MainActivity : Activity() {
         } })
         column.addView(Button(this).apply { text = "Forget connection"; setOnClickListener {
             GlucoseService.stop(this@MainActivity); Store.clear(this@MainActivity); LearnedEstimate.current = null; url.setText(""); token.setText("")
-            GlucoseWidget.updateAll(this@MainActivity, Snapshot()); status.text = "Connection and fit removed from this phone."; showFit()
+            GlucoseWidget.updateAll(this@MainActivity, Snapshot()); status.text = "Connection, fit and saved readings removed from this phone."; showFit()
         } })
         val scroll = ScrollView(this).apply { addView(column); fitsSystemWindows = true }
         setContentView(scroll)
@@ -152,20 +168,24 @@ class MainActivity : Activity() {
         showFit()
     }
 
+    private fun keptDays() = Store.history(this).days(System.currentTimeMillis() - ModelFitter.FIT_DAYS * DAY)
+
     private fun showFit() {
         val m = Store.fitted(this)
         val date = m?.fittedMillis()
+        val kept = "%.1f".format(java.util.Locale.ROOT, keptDays())
         fitState.text = if (m == null)
-            "Built-in damped trend. Fitting it to this person's own last ${ModelFitter.FIT_DAYS} days usually makes it closer; the fit is checked before you decide."
+            "Built-in damped trend. Fitting it to this person's own last ${ModelFitter.FIT_DAYS} days usually makes it closer; the fit is checked before it is used. Saved on this phone: $kept days."
         else "Fitted" + (if (date != null) " on " + java.text.DateFormat.getDateInstance().format(java.util.Date(date)) else "") +
             " to ${Math.round(m.days)} days: average miss ${"%.1f".format(java.util.Locale.ROOT, m.fittedMiss)} vs ${"%.1f".format(java.util.Locale.ROOT, m.dampedMiss)} mg/dL for the damped trend." +
-            (if (date != null && System.currentTimeMillis() - date > 45 * 86_400_000L) " Over 45 days old; refit it." else "")
+            (if (date != null && System.currentTimeMillis() - date > 45 * DAY) (if (Store.autoRefit(this)) " Over 45 days old: newer fits have not scored better." else " Over 45 days old; refit it.") else "")
         fitButton.isEnabled = !fitting
         fitButton.text = if (fitting) "Fitting…" else if (m == null) "Fit estimate to my data" else "Refit estimate to my data"
         unfitButton.isEnabled = !fitting && m != null
+        importButton.isEnabled = !fitting
     }
 
-    private fun isShareSelected() = source.selectedItemPosition > 0
+    private fun isShareSelected() = source.selectedItemPosition < NIGHTSCOUT
 
     /** Switches the fields between a Nightscout address and credential, and a Dexcom username and password; keeps what was typed for the other. */
     private fun showSource() {
@@ -173,7 +193,7 @@ class MainActivity : Activity() {
         if (shownShare != null && shownShare != share) { val typed = url.text.toString(); url.setText(otherText); otherText = typed; token.setText("") }
         shownShare = share
         kind.visibility = if (share) View.GONE else View.VISIBLE
-        sourceHelp.text = if (share) "Reads straight from Dexcom Share (unofficial; Dexcom may change it). Use the login of the account that shares, not a follower's. Share must be on with at least one follower. Glucose only: no insulin on board, and no fitting (Share keeps 24 hours)."
+        sourceHelp.text = if (share) "Reads straight from Dexcom Share (unofficial; Dexcom may change it). Use the login of the account that shares, not a follower's. Share must be on with at least one follower. Glucose only: no insulin on board. The estimate is fitted from readings saved on this phone (or an imported Clarity export)."
             else "Gluroo: Connections › DIY / Nightscout (Loop) gives the URL and API secret. Own Nightscout: your site address, plus a read-only access token (Admin Tools)."
         urlLabel.text = if (share) "Dexcom username, email or phone number" else "Nightscout or Gluroo URL"
         url.hint = if (share) "The account that shares" else "https://your-id.ns.gluroo.com or https://yoursite.example.com"
@@ -198,7 +218,7 @@ class MainActivity : Activity() {
         if (isShareSelected()) {
             val user = url.text.toString().trim()
             try {
-                server = Share.SOURCE_PREFIX + Share.REGIONS[source.selectedItemPosition - 1]
+                server = Share.SOURCE_PREFIX + Share.REGIONS[source.selectedItemPosition]
                 val stored = Store.header(this)
                 val sameLogin = stored != null && Share.isCredential(stored) && Share.login(stored).first == user
                 header = if (token.text.isEmpty()) {
@@ -261,22 +281,33 @@ class MainActivity : Activity() {
 
     private fun confirmFit() {
         val server = Store.server(this); val header = Store.header(this)
-        if (server == null || header == null) { fitState.text = "Connect first, then fit."; return }
-        if (Share.isShare(server)) { fitState.text = "Fitting needs weeks of readings, and Dexcom Share keeps only 24 hours. The built-in damped trend stays in use; connect a Nightscout or Gluroo site with this person's history to fit."; return }
+        val nightscout = server != null && header != null && !Share.isShare(server)
+        val kept = keptDays()
+        if (!nightscout && kept < ModelFitter.MIN_DAYS) {
+            fitState.text = "Fitting needs at least ${ModelFitter.MIN_DAYS} days of readings; this phone has " + "%.1f".format(java.util.Locale.ROOT, kept) +
+                ". Dexcom Share keeps only 24 hours, so N8 saves readings as they arrive; or import a Dexcom Clarity export to fit now. The built-in damped trend stays in use."
+            return
+        }
+        val from = if (nightscout) "N8 will download the last ${ModelFitter.FIT_DAYS} days of CGM readings from ${Gluroo.sourceName(server!!)} (one request, a few MB; use Wi-Fi if data is limited), add them to the readings saved on this phone, and fit"
+            else "N8 will fit on the last ${ModelFitter.FIT_DAYS} days of readings saved on this phone"
         AlertDialog.Builder(this).setTitle("Fit estimate")
-            .setMessage("N8 will download the last ${ModelFitter.FIT_DAYS} days of CGM readings from ${Gluroo.sourceName(server)} (one request, a few MB; use Wi-Fi if data is limited), fit the estimate on this phone (20 minutes, and 5/10/15 where a fit beats the built-in trend), and show how it scores on weeks it was not fitted on before you decide.\n\nNothing is uploaded and the readings are not kept. Low and high notices are not affected.")
-            .setPositiveButton("Continue") { _, _ -> fit(server, header) }.setNegativeButton("Cancel", null).show()
+            .setMessage("$from the estimate on this phone (20 minutes, and 5/10/15 where a fit beats the built-in trend), and show how it scores on weeks it was not fitted on before you decide.\n\nNothing is uploaded. Only times and glucose values are kept, on this phone. Low and high notices are not affected.")
+            .setPositiveButton("Continue") { _, _ -> fit(if (nightscout) server else null, if (nightscout) header else null) }.setNegativeButton("Cancel", null).show()
     }
 
-    private fun fit(server: String, header: String) {
+    /** Fits on the readings kept on this phone; with a Nightscout or Gluroo site, its history is downloaded and merged first. */
+    private fun fit(server: String?, header: String?) {
         fitting = true; showFit()
         val useMmol = Store.mmol(this)
+        val current = Store.fitted(this)
+        val history = Store.history(this)
         worker.execute {
             var model: FittedModel? = null
             val message = try {
                 val now = System.currentTimeMillis()
-                val json = Gluroo.history(server, header, now - ModelFitter.FIT_DAYS * 86_400_000L, now)
-                val result = ModelFitter.fit(Reading.parseAll(json, now))
+                val since = now - ModelFitter.FIT_DAYS * DAY
+                if (server != null && header != null) history.merge(Reading.parseAll(Gluroo.history(server, header, since, now), now), now)
+                val result = ModelFitter.fit(history.since(since), now, current)
                 if (result.usable) model = result.model
                 ModelFitter.report(result, useMmol) + if (result.usable) "" else "\n\nThe shown estimate is unchanged."
             } catch (e: ApiException) {
@@ -290,8 +321,67 @@ class MainActivity : Activity() {
                 val ready = model
                 if (ready != null) dialog.setPositiveButton("Use it") { _, _ ->
                     Store.saveFitted(this, ready); LearnedEstimate.current = ready; showFit()
-                    fitState.text = fitState.text.toString() + " Shows from the next reading. Refit about once a month."
+                    fitState.text = fitState.text.toString() + " Shows from the next reading." +
+                        if (Store.autoRefit(this)) " Checked again weekly." else " Refit every few weeks, or turn on automatic refit."
                 }.setNegativeButton("Not now", null)
+                else dialog.setPositiveButton("OK", null)
+                dialog.show()
+            }
+        }
+    }
+
+    private fun pickClarity() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel", "application/octet-stream"))
+        }
+        try { startActivityForResult(intent, PICK_CLARITY) } catch (e: Exception) { fitState.text = "No file picker is available on this phone." }
+    }
+
+    @Deprecated("Activity result API needs AndroidX; this app has no dependencies.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_CLARITY || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        importClarity(uri)
+    }
+
+    /** Reads a Clarity export on the worker (times and glucose values only), lines it up with kept readings, saves it, then offers a fit. */
+    private fun importClarity(uri: Uri) {
+        fitting = true; showFit()
+        fitState.text = "Reading the Clarity export…"
+        val history = Store.history(this)
+        worker.execute {
+            var added = 0; var ready = false
+            val message = try {
+                val now = System.currentTimeMillis()
+                val parsed = contentResolver.openInputStream(uri)?.use { stream ->
+                    ClarityImport.parse(stream.bufferedReader(Charsets.UTF_8), java.time.ZoneId.systemDefault())
+                } ?: throw IllegalArgumentException("The file could not be opened.")
+                if (parsed.readings.isEmpty()) throw IllegalArgumentException("The export has no glucose readings.")
+                val shift = ClarityImport.offsetHours(parsed.readings, history.since(0))
+                val readings = if (shift == 0) parsed.readings else parsed.readings.map { Reading(it.mgdl, it.time + shift * 3_600_000L, null) }
+                val recent = readings.count { it.time >= now - LocalHistory.KEEP_DAYS * DAY }
+                added = history.merge(readings, now)
+                val days = history.days(now - ModelFitter.FIT_DAYS * DAY)
+                ready = days >= ModelFitter.MIN_DAYS
+                "Read ${readings.size} readings" + (if (parsed.skipped > 0) " (${parsed.skipped} skipped: High, Low or unreadable)" else "") + "; " +
+                    "$added new" + (if (recent < readings.size) ", ${readings.size - recent} older than ${LocalHistory.KEEP_DAYS} days left out" else "") + "." +
+                    (if (shift != 0) " Times were shifted ${if (shift > 0) "+" else ""}$shift h to match readings already saved (the phone's time zone differs from the export's)." else "") +
+                    "\n\nSaved on this phone for fitting: " + "%.1f".format(java.util.Locale.ROOT, days) + " of the last ${ModelFitter.FIT_DAYS} days." +
+                    if (ready) " Fit the estimate now?" else " Fitting needs ${ModelFitter.MIN_DAYS.toInt()} days; export a longer period from Clarity."
+            } catch (e: IllegalArgumentException) { e.message ?: "This file could not be read." }
+            catch (e: OutOfMemoryError) { "Not enough memory on this phone to read this file." }
+            catch (e: Exception) { "This file could not be read." }
+            runOnUiThread {
+                fitting = false; showFit()
+                if (isFinishing) return@runOnUiThread
+                val dialog = AlertDialog.Builder(this).setTitle("Import Dexcom Clarity export").setMessage(message)
+                if (ready) dialog.setPositiveButton("Fit now") { _, _ ->
+                    // Nightscout sources ask first (the fit also downloads); otherwise only saved readings are used, so fit straight away.
+                    val server = Store.server(this)
+                    if (server != null && Store.header(this) != null && !Share.isShare(server)) confirmFit() else fit(null, null)
+                }.setNegativeButton("Later", null)
                 else dialog.setPositiveButton("OK", null)
                 dialog.show()
             }
