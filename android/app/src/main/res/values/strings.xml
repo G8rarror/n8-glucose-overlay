@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="widget_description">Glucose, trend, 20-minute estimate and insulin on board from Gluroo or Nightscout (read-only).</string>
+    <string name="widget_description">Glucose, trend, estimate and insulin on board from Dexcom Share, Gluroo or Nightscout (read-only). Resize it for a graph; tap a part for its history.</string>
 </resources>

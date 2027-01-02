@@ -93,12 +93,75 @@ class LocalHistory(private val file: File) {
         return if (r.size < 2) 0.0 else (r.last().first - r[0].first) / DAY.toDouble()
     }
 
-    /** Readings a Share poll should ask for: the usual few, or enough to fill the gap since the newest kept reading (at most 288, Share's 24 hours). */
-    fun shareCount(now: Long): Int {
+    /**
+     * Readings a poll should ask for: the usual few, or enough to fill the gap since the newest kept reading (at most 288: 24 hours,
+     * all Share keeps). Used for Share and for Gluroo/Nightscout, so the history screens have no holes from screen-off time.
+     */
+    fun gapCount(now: Long): Int {
         val minutes = newest()?.let { (now - it) / 60_000.0 } ?: 1440.0
         val wanted = Math.ceil(minutes.coerceIn(0.0, 1440.0) / 5).toInt() + 2
         return wanted.coerceIn(SensorQuality.READINGS_NEEDED, 288)
     }
+}
+
+/**
+ * Insulin on board as the site reported it, kept on this phone for the Insulin screen's chart: time and units only, one line each,
+ * in app-private storage, at most one sample per IOB refresh (about every 10 minutes). Dropped after KEEP_DAYS; Forget deletes it.
+ */
+class IobLog(private val file: File) {
+    companion object {
+        const val FILE_NAME = "iob-history.csv"
+        const val HEADER = "time_utc,iob"
+        const val KEEP_DAYS = 90
+        private const val DAY = 86_400_000L
+    }
+
+    private var rows: MutableList<Pair<Long, Double>>? = null
+    private var lastTrim = 0L
+
+    @Synchronized private fun load(): MutableList<Pair<Long, Double>> {
+        rows?.let { return it }
+        val list = ArrayList<Pair<Long, Double>>()
+        try {
+            if (file.exists()) file.forEachLine { line ->
+                val p = line.split(',')
+                if (p.size >= 2) {
+                    val t = try { Instant.parse(p[0]).toEpochMilli() } catch (e: Exception) { null }
+                    val u = p[1].trim().toDoubleOrNull()
+                    if (t != null && u != null && u in -10.0..100.0) list.add(t to u)
+                }
+            }
+        } catch (e: Exception) { }
+        list.sortBy { it.first }
+        return list.also { rows = it }
+    }
+
+    private fun line(r: Pair<Long, Double>) = Instant.ofEpochMilli(r.first / 1000 * 1000).toString() + "," + "%.2f".format(java.util.Locale.ROOT, r.second)
+
+    /** Adds one sample (ignored when not newer than the last by a minute). Never throws. */
+    @Synchronized fun add(time: Long, iob: Double, now: Long) {
+        try {
+            val kept = load()
+            if (iob !in -10.0..100.0 || (kept.isNotEmpty() && time - kept.last().first < 60_000)) return
+            kept.add(time to iob)
+            val cutoff = now - KEEP_DAYS * DAY
+            file.parentFile?.mkdirs()
+            if (now - lastTrim > DAY && kept[0].first < cutoff) {
+                lastTrim = now
+                val all = kept.filter { it.first >= cutoff }.toMutableList()
+                rows = all
+                val temporary = File(file.path + ".tmp")
+                temporary.writeText(HEADER + "\n" + all.joinToString("") { line(it) + "\n" })
+                if (!temporary.renameTo(file)) { file.delete(); temporary.renameTo(file) }
+            } else if (!file.exists()) file.writeText(HEADER + "\n" + line(time to iob) + "\n")
+            else file.appendText(line(time to iob) + "\n")
+        } catch (e: Exception) { rows = null }
+    }
+
+    /** Samples since a time, oldest first. */
+    @Synchronized fun since(t: Long): List<Pair<Long, Double>> = load().filter { it.first >= t }
+
+    @Synchronized fun oldest(): Long? = load().firstOrNull()?.first
 }
 
 /**

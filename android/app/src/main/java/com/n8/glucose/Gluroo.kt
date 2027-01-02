@@ -23,7 +23,7 @@ object Gluroo {
     const val HISTORY_COUNT = 6
     /** Marks a stored Nightscout access token (sent as a bearer token) rather than an api-secret header. */
     const val TOKEN_PREFIX = "token:"
-    private const val USER_AGENT = "N8GlucoseAndroid/1.6.0"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.7.0"
 
     /**
      * Any HTTPS Nightscout site, optionally on another port or under a path. Never plain HTTP, user info, a query,
@@ -70,9 +70,12 @@ object Gluroo {
     /** Checks a stored credential: a 40-character api-secret header, or a prefixed access token. */
     fun credential(stored: String) = if (isToken(stored)) accessToken(stored) else header(stored, true)
 
-    /** One request per poll: the trend uses the newest 30 minutes; the sensor-quality check looks back over more readings. */
-    fun entries(server: String, header: String, now: Long): Reading? =
-        Reading.parse(get(server, header, "/api/v1/entries.json?count=${SensorQuality.READINGS_NEEDED}"), now)
+    /**
+     * One request per poll: the trend uses the newest 30 minutes; the sensor-quality check looks back over more readings. After the
+     * screen was off, `count` asks for enough to fill the saved readings' gap (LocalHistory.gapCount, at most 24 hours), in the same request.
+     */
+    fun entries(server: String, header: String, now: Long, count: Int = SensorQuality.READINGS_NEEDED): Reading? =
+        Reading.parse(get(server, header, "/api/v1/entries.json?count=$count", if (count > SensorQuality.READINGS_NEEDED) 2 * 1024 * 1024 else 65536), now)
 
     /** CGM entries since a time, for fitting the estimate. One GET, only when someone asks for a fit. */
     fun history(server: String, header: String, sinceMillis: Long, now: Long): String {

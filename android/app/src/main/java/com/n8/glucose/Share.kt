@@ -31,7 +31,7 @@ object Share {
     private val WT = Regex("Date\\((\\d{1,15})(?:[+-]\\d{4})?\\)")
     private val TREND_NAMES = arrayOf("None", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown", "NotComputable", "RateOutOfRange")
     private const val MAX_BYTES = 65536
-    private const val USER_AGENT = "N8GlucoseAndroid/1.6.0"
+    private const val USER_AGENT = "N8GlucoseAndroid/1.7.0"
 
     /** POST url with a JSON body; returns HTTP status and body. Replaced in unit tests. */
     var transport: (url: String, body: String) -> Pair<Int, String> = ::post

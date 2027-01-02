@@ -22,14 +22,14 @@ class HistoryTest {
         val file = temp()
         val h = LocalHistory(file)
         assertEquals(0.0, h.days(0), 0.0)
-        assertEquals(288, h.shareCount(now))
+        assertEquals(288, h.gapCount(now))
         val first = (0 until 12).map { Reading(120 + it, now - (11 - it) * 300_000L, "Flat") }
         assertEquals(12, h.merge(first, now))
         assertEquals(0, h.merge(first.map { Reading(it.mgdl, it.time + 10_000, null) }, now)) // same times within 30 s
         assertEquals(1, h.merge(listOf(Reading(140, now + 300_000, null)), now + 300_000))
         assertEquals(now + 300_000, h.newest())
-        assertEquals(SensorQuality.READINGS_NEEDED, h.shareCount(now + 300_000))
-        assertEquals(26, h.shareCount(now + 300_000 + 2 * 3_600_000L)) // 2 h gap: 24 + 2
+        assertEquals(SensorQuality.READINGS_NEEDED, h.gapCount(now + 300_000))
+        assertEquals(26, h.gapCount(now + 300_000 + 2 * 3_600_000L)) // 2 h gap: 24 + 2
         assertEquals(0, h.merge(null, now))
         assertEquals(0, h.merge(listOf(Reading(0, now, null), Reading(1200, now + 1, null)), now)) // implausible values
         assertEquals(0, h.merge(listOf(Reading(100, now - 91 * day, null)), now)) // older than KEEP_DAYS

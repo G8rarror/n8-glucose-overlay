@@ -49,6 +49,13 @@ class MainActivity : Activity() {
     private lateinit var autoRefit: CheckBox
     private lateinit var pumpBox: LinearLayout
     companion object {
+        const val EXTRA_TAB = "tab"
+        const val TAB_GLUCOSE = "glucose"
+        const val TAB_INSULIN = "insulin"
+        const val TAB_ESTIMATE = "estimate"
+        const val TAB_SETTINGS = "settings"
+        private val TABS = listOf(TAB_GLUCOSE to "Glucose", TAB_INSULIN to "Insulin", TAB_ESTIMATE to "Estimate", TAB_SETTINGS to "Settings")
+        private const val TICK_MS = 30_000L
         /** Spinner position of "Gluroo or Nightscout"; positions before it are Share regions in Share.REGIONS order. */
         private const val NIGHTSCOUT = 3
         private const val PICK_CLARITY = 7
@@ -62,7 +69,7 @@ class MainActivity : Activity() {
         fun text(s: String, size: Float = 15f, bold: Boolean = false) = TextView(this).apply {
             text = s; textSize = size; if (bold) setTypeface(typeface, Typeface.BOLD); setPadding(0, pad / 2, 0, pad / 4)
         }
-        column.addView(text("N8 Glucose", 24f, true))
+        column.addView(text("Settings", 24f, true))
         column.addView(text("A home-screen widget for glucose from Gluroo, any Nightscout site, or Dexcom Share: reading, trend, a 5- to 20-minute estimate and (from Nightscout sites) insulin on board. Read-only: it never changes anything at the source and never talks to the pump. It is a secondary display; rely on your CGM, app and pump alarms.", 13f))
         column.addView(text("Data source", 14f, true))
         val sources = listOf("Dexcom Share · United States", "Dexcom Share · outside the US", "Dexcom Share · Japan", "Gluroo or Nightscout (advanced)")
@@ -160,8 +167,9 @@ class MainActivity : Activity() {
         column.addView(pumpBox)
         showSource()
         column.addView(text("Add the widget", 14f, true))
-        column.addView(text("Long-press the home screen › Widgets › N8 Glucose. Or use the button below, if your launcher supports it.", 13f))
+        column.addView(text("Long-press the home screen › Widgets › N8 Glucose. Or use the button below, if your launcher supports it. Resize it for more: small shows the reading, large adds a 3-hour graph. Tap a part of it to open that history here.", 13f))
         column.addView(Button(this).apply { text = "Add widget to home screen"; setOnClickListener { pinWidget() } })
+        column.addView(Button(this).apply { text = "Widget appearance"; setOnClickListener { startActivity(Intent(this@MainActivity, WidgetSettingsActivity::class.java)) } })
         column.addView(text("Keep it running", 14f, true))
         column.addView(text("Some phones stop background apps. Set N8 Glucose's battery use to Unrestricted. It fetches glucose only while the screen is on (plus the pump data check, if on), so the cost is small.", 13f))
         column.addView(Button(this).apply { text = "Battery settings for N8 Glucose"; setOnClickListener {
@@ -171,14 +179,82 @@ class MainActivity : Activity() {
             GlucoseService.stop(this@MainActivity); Store.clear(this@MainActivity); LearnedEstimate.current = null; url.setText(""); token.setText("")
             GlucoseWidget.updateAll(this@MainActivity, Snapshot()); status.text = "Connection, fit and saved readings removed from this phone."; showFit()
         } })
-        val scroll = ScrollView(this).apply { addView(column); fitsSystemWindows = true }
-        setContentView(scroll)
+        val scroll = ScrollView(this).apply { addView(column) }
+        styleButtons(column)
+        buildTabs(scroll)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         showState()
     }
 
-    override fun onResume() { super.onResume(); showState() }
+    private val screens = HashMap<String, Screen>()
+    private val tabViews = HashMap<String, View>()
+    private val tabButtons = HashMap<String, TextView>()
+    private var tab = TAB_GLUCOSE
+    private val ticker = android.os.Handler(android.os.Looper.getMainLooper())
+    private val tick = object : Runnable { override fun run() { screens[tab]?.refresh(); ticker.postDelayed(this, TICK_MS) } }
+
+    /** Glucose, Insulin, Estimate and Settings tabs along the bottom; Settings is the setup screen. */
+    private fun buildTabs(settings: View) {
+        window.statusBarColor = Palette.BG; window.navigationBarColor = Palette.BG
+        val ui = Ui(this)
+        screens[TAB_GLUCOSE] = GlucoseScreen(this, worker)
+        screens[TAB_INSULIN] = InsulinScreen(this, worker)
+        screens[TAB_ESTIMATE] = EstimateScreen(this, worker)
+        val content = android.widget.FrameLayout(this)
+        for ((key, _) in TABS) {
+            val v = screens[key]?.view ?: settings
+            tabViews[key] = v; v.visibility = View.GONE
+            content.addView(v, android.widget.FrameLayout.LayoutParams(-1, -1))
+        }
+        val bar = ui.row().apply { setBackgroundColor(Palette.CARD); setPadding(ui.dp(6), ui.dp(4), ui.dp(6), ui.dp(4)) }
+        for ((key, label) in TABS) {
+            val b = ui.text(label, 13f, Palette.MUTED).apply {
+                gravity = android.view.Gravity.CENTER; setPadding(0, ui.dp(10), 0, ui.dp(10))
+                setOnClickListener { show(key) }
+            }
+            tabButtons[key] = b; bar.addView(ui.weighted(b))
+        }
+        val root = ui.column().apply {
+            setBackgroundColor(Palette.BG); fitsSystemWindows = true
+            addView(content, LinearLayout.LayoutParams(-1, 0, 1f)); addView(bar, LinearLayout.LayoutParams(-1, -2))
+        }
+        setContentView(root)
+        show(startTab(intent))
+    }
+
+    /** Calm Night buttons on the Settings tab: rounded, sentence case; Save and start filled teal, Forget coral. */
+    private fun styleButtons(v: View) {
+        if (v is android.view.ViewGroup) { for (i in 0 until v.childCount) styleButtons(v.getChildAt(i)); return }
+        if (v is Button && v !is android.widget.CompoundButton) Ui(this).styleButton(v, primary = v.text == "Save and start", danger = v.text == "Forget connection")
+    }
+
+    /** Not connected yet: Settings. Otherwise the tab the widget asked for, or Glucose. */
+    private fun startTab(i: Intent?): String {
+        if (Store.header(this) == null) return TAB_SETTINGS
+        return i?.getStringExtra(EXTRA_TAB)?.takeIf { t -> TABS.any { it.first == t } } ?: TAB_GLUCOSE
+    }
+
+    private fun show(key: String) {
+        tab = key
+        for ((k, v) in tabViews) v.visibility = if (k == key) View.VISIBLE else View.GONE
+        for ((k, b) in tabButtons) {
+            b.setTextColor(if (k == key) Palette.TEAL else Palette.MUTED)
+            b.typeface = if (k == key) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        screens[key]?.refresh()
+        if (key == TAB_SETTINGS) showState()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent?.getStringExtra(EXTRA_TAB)?.let { show(startTab(intent)) }
+    }
+
+    override fun onPause() { ticker.removeCallbacks(tick); super.onPause() }
+
+    override fun onResume() { super.onResume(); showState(); screens[tab]?.refresh(); ticker.removeCallbacks(tick); ticker.postDelayed(tick, TICK_MS) }
     override fun onDestroy() { worker.shutdown(); super.onDestroy() }
 
     private fun showState() {

@@ -124,11 +124,12 @@ class GlucoseService : Service() {
                 LearnedEstimate.current = Store.fitted(this)
                 val isShare = Share.isShare(server)
                 val history = Store.history(this)
+                // After the screen was off or the phone offline, ask for enough to fill the gap in the saved readings (at most 24 hours).
+                val count = history.gapCount(System.currentTimeMillis())
                 val reading = if (isShare) {
                     val client = shareClient(server, header)
-                    // After the screen was off or the phone offline, ask for enough to fill the gap (Share keeps 24 hours).
-                    client.latest(System.currentTimeMillis(), history.shareCount(System.currentTimeMillis())).also { if (client.accountId != Store.shareAccountId(this)) Store.saveShareAccountId(this, client.accountId) }
-                } else Gluroo.entries(server, header, System.currentTimeMillis())
+                    client.latest(System.currentTimeMillis(), count).also { if (client.accountId != Store.shareAccountId(this)) Store.saveShareAccountId(this, client.accountId) }
+                } else Gluroo.entries(server, header, System.currentTimeMillis(), count)
                 history.merge(reading?.recent, System.currentTimeMillis())
                 val after = System.currentTimeMillis()
                 next = when {
@@ -140,7 +141,12 @@ class GlucoseService : Service() {
                 // Dexcom Share carries glucose only: no insulin on board.
                 if (isShare) next = next.with(iob = null, iobTime = 0)
                 else if (after - next.iobTime >= IOB_POLL_MS - 5_000) {
-                    try { next = next.with(iob = Gluroo.iob(server, header), iobTime = System.currentTimeMillis()) }
+                    try {
+                        val t = System.currentTimeMillis()
+                        val iob = Gluroo.iob(server, header)
+                        next = next.with(iob = iob, iobTime = t)
+                        if (iob != null) Store.iobLog(this).add(t, iob, t)
+                    }
                     catch (e: ApiException) { if (e.status == 429) { policy.fail(429, after); next = next.with(status = "Daily API limit · paused until 00:00 UTC", error = true) } }
                     catch (e: Exception) { /* IOB is optional; glucose is unaffected */ }
                     if (PumpNotice.active(this) && !next.error) {

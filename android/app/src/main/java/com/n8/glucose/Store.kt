@@ -43,6 +43,14 @@ class Snapshot(
         Snapshot(reading, iob, iobTime, status, error)
 }
 
+/** Widget appearance. text: 0 small, 1 medium, 2 large. opacity: background, percent. */
+class WidgetLook(val opacity: Int = DEFAULT_OPACITY, val text: Int = 1, val iob: Boolean = true, val change: Boolean = true, val estimate: Boolean = true, val graph: Boolean = true) {
+    companion object { const val DEFAULT_OPACITY = 92 }
+    val scale: Float get() = when (text) { 0 -> 0.88f; 2 -> 1.15f; else -> 1f }
+    fun with(opacity: Int = this.opacity, text: Int = this.text, iob: Boolean = this.iob, change: Boolean = this.change, estimate: Boolean = this.estimate, graph: Boolean = this.graph) =
+        WidgetLook(opacity, text, iob, change, estimate, graph)
+}
+
 object Store {
     private const val KEY_ALIAS = "n8-gluroo-header"
     fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("n8", Context.MODE_PRIVATE)
@@ -97,6 +105,18 @@ object Store {
     @Synchronized fun history(c: Context): LocalHistory =
         history ?: LocalHistory(java.io.File(c.applicationContext.filesDir, LocalHistory.FILE_NAME)).also { history = it }
 
+    private var iobLog: IobLog? = null
+    @Synchronized fun iobLog(c: Context): IobLog =
+        iobLog ?: IobLog(java.io.File(c.applicationContext.filesDir, IobLog.FILE_NAME)).also { iobLog = it }
+
+    /** Widget appearance; applies to every N8 widget. */
+    fun widgetLook(c: Context) = prefs(c).let {
+        WidgetLook(it.getInt("wOpacity", WidgetLook.DEFAULT_OPACITY).coerceIn(0, 100), it.getInt("wText", 1).coerceIn(0, 2),
+            it.getBoolean("wIob", true), it.getBoolean("wChange", true), it.getBoolean("wEstimate", true), it.getBoolean("wGraph", true))
+    }
+    fun saveWidgetLook(c: Context, w: WidgetLook) = prefs(c).edit().putInt("wOpacity", w.opacity).putInt("wText", w.text)
+        .putBoolean("wIob", w.iob).putBoolean("wChange", w.change).putBoolean("wEstimate", w.estimate).putBoolean("wGraph", w.graph).apply()
+
     fun loadPolicy(c: Context) = prefs(c).let { PollPolicy(it.getLong("next", 0), it.getLong("lastAttempt", 0), it.getInt("failures", 0), it.getBoolean("unauthorized", false), it.getInt("authFailures", 0).coerceIn(0, PollPolicy.MAX_AUTH_FAILURES)) }
     fun savePolicy(c: Context, p: PollPolicy) = prefs(c).edit().putLong("next", p.next).putLong("lastAttempt", p.lastAttempt)
         .putInt("failures", p.failures).putBoolean("unauthorized", p.unauthorized).putInt("authFailures", p.authFailures).apply()
@@ -121,7 +141,10 @@ object Store {
         prefs(c).edit().clear().apply()
         try { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS) } catch (e: Exception) { }
         // Saved readings go with the connection.
-        synchronized(this) { history = null; java.io.File(c.applicationContext.filesDir, LocalHistory.FILE_NAME).delete() }
+        synchronized(this) {
+            history = null; java.io.File(c.applicationContext.filesDir, LocalHistory.FILE_NAME).delete()
+            iobLog = null; java.io.File(c.applicationContext.filesDir, IobLog.FILE_NAME).delete()
+        }
     }
 
     // The api-secret header is stored encrypted with a key kept in the Android Keystore; it never leaves this phone.
